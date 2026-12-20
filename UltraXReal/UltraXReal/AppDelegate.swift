@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -11,7 +12,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var spatialTracker: SpatialTracker?
     private var spatialRenderer: SpatialRenderer?
     private var isSpatialActive = false
-    private var globalHotkeyMonitor: Any?
+    private var hotKeyHandler: EventHandlerRef?
+    private var hotKeys: [EventHotKeyRef] = []
+    private var displayObserver: NSObjectProtocol?
+    private var displayCheck: DispatchWorkItem?
+    private var rearrangeAttempts = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -21,7 +26,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.image?.isTemplate = true
         }
 
-        setupRecenterHotkey()
+        installHotKeyHandler()
         buildMenu()
 
         // Restore previous state
@@ -37,9 +42,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         if isSpatialActive {
             disableSpatialMode()
-        }
-        if let monitor = globalHotkeyMonitor {
-            NSEvent.removeMonitor(monitor)
         }
     }
 
@@ -59,7 +61,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(staticItem)
 
         // Spatial mode toggle
-        let spatialTitle = isSpatialActive ? "Disable Spatial" : "Enable Spatial (Floating)"
+        let spatialTitle = isSpatialActive ? "Disable Spatial (Cmd+Shift+X)" : "Enable Spatial (Floating)"
         let spatialItem = NSMenuItem(title: spatialTitle, action: #selector(toggleSpatialDisplay), keyEquivalent: "s")
         spatialItem.target = self
         if isSpatialActive {
@@ -107,6 +109,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         spatialMenu.addItem(recenterItem)
 
         spatialMenu.addItem(NSMenuItem.separator())
+
+        // Display size
+        let sizeMenu = NSMenu()
+        for percent in [75, 100, 125, 150, 200] {
+            let title = percent == 100 ? "100% (fits view)" : "\(percent)%"
+            let item = NSMenuItem(title: title, action: #selector(changeDisplaySize(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = percent
+            if Int((settings.spatialDisplaySize * 100).rounded()) == percent { item.state = .on }
+            sizeMenu.addItem(item)
+        }
+        let sizeItem = NSMenuItem(title: "Display Size", action: nil, keyEquivalent: "")
+        sizeItem.submenu = sizeMenu
+        spatialMenu.addItem(sizeItem)
+
+        // Resolution of the floating display
+        let spatialResMenu = NSMenu()
+        for resolution in SpatialResolution.allCases {
+            let item = NSMenuItem(title: resolution.label, action: #selector(changeSpatialResolution(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = resolution.rawValue
+            if settings.spatialResolution == resolution { item.state = .on }
+            spatialResMenu.addItem(item)
+        }
+        let spatialResItem = NSMenuItem(title: "Display Resolution", action: nil, keyEquivalent: "")
+        spatialResItem.submenu = spatialResMenu
+        spatialMenu.addItem(spatialResItem)
 
         // Sensitivity
         let sensMenu = NSMenu()
@@ -161,7 +190,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(fpsItem)
 
             if let id = displayManager.currentDisplayID {
-                let canvasItem = NSMenuItem(title: "Canvas: 3840x2160 (ID: \(id))", action: nil, keyEquivalent: "")
+                let canvasItem = NSMenuItem(title: "Canvas: \(settings.spatialResolution.rawValue) (ID: \(id))", action: nil, keyEquivalent: "")
                 canvasItem.isEnabled = false
                 menu.addItem(canvasItem)
             }
@@ -274,8 +303,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func enableSpatialMode() {
+        // Without this permission the output window would just cover the glasses in black
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess()
+            DispatchQueue.main.async { [weak self] in
+                self?.showScreenRecordingAlert()
+            }
+            return
+        }
+
         // 1. Create large canvas virtual display
-        displayManager.enableSpatialCanvas()
+        let resolution = settings.spatialResolution
+        displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height))
 
         // 2. Wait for display, then set up the spatial pipeline
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -289,27 +328,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 DisplayMirrorHelper.unmirror(displayID: xrealID)
             }
 
+            guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: virtualID) else {
+                self.failSpatialMode("The XReal Air display was not found.")
+                return
+            }
+            self.applySpatialLayout(canvasID: virtualID, glassesID: xrealID)
+
             // 3. Start IMU
             let imu = XRealIMUService()
-            imu.start()
+            guard imu.start() else {
+                self.failSpatialMode("The head tracking sensor could not be opened.")
+                return
+            }
             self.imuService = imu
 
             // 4. Start spatial tracker
             let tracker = SpatialTracker(imuService: imu)
             tracker.sensitivity = self.settings.spatialSensitivity
             tracker.smoothing = self.settings.spatialSmoothing
+            tracker.displaySize = CGFloat(self.settings.spatialDisplaySize)
             tracker.leanToZoomEnabled = self.settings.leanToZoomEnabled
             self.spatialTracker = tracker
 
             // 5. Start renderer
             let renderer = SpatialRenderer(
                 virtualDisplayID: virtualID,
-                spatialTracker: tracker
+                spatialTracker: tracker,
+                canvasWidth: resolution.width,
+                canvasHeight: resolution.height
             )
+            renderer.onFailure = { [weak self] message in
+                self?.failSpatialMode(message)
+            }
             renderer.start()
             self.spatialRenderer = renderer
 
             self.isSpatialActive = true
+            self.registerHotKeys()
+            self.watchDisplays(canvasID: virtualID, glassesID: xrealID)
             self.settings.displayWasEnabled = true
             self.settings.spatialMode = true
 
@@ -323,7 +379,78 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func failSpatialMode(_ message: String) {
+        disableSpatialMode()
+        let alert = NSAlert()
+        alert.messageText = "Spatial mode could not be started"
+        alert.informativeText = message
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func showScreenRecordingAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Screen recording permission required"
+        alert.informativeText = "Spatial mode needs to capture the virtual display. Allow UltraXReal under Privacy & Security > Screen & System Audio Recording, then restart the app."
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func applySpatialLayout(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+        let resolution = settings.spatialResolution
+        displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height)
+        if !DisplayMirrorHelper.arrangeForSpatial(canvasID: canvasID, glassesID: glassesID) {
+            print("[Spatial] Could not arrange displays")
+        }
+    }
+
+    /// Leave spatial mode when the glasses are unplugged, and restore the layout when
+    /// macOS resets it.
+    private func watchDisplays(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+        rearrangeAttempts = 0
+        displayObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.scheduleDisplayCheck(canvasID: canvasID, glassesID: glassesID)
+        }
+        scheduleDisplayCheck(canvasID: canvasID, glassesID: glassesID)
+    }
+
+    private func scheduleDisplayCheck(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+        displayCheck?.cancel()
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.isSpatialActive else { return }
+            guard CGDisplayIsOnline(glassesID) != 0, CGDisplayIsOnline(canvasID) != 0 else {
+                self.disableSpatialMode()
+                return
+            }
+            if CGDisplayPixelsWide(canvasID) == self.settings.spatialResolution.width,
+               DisplayMirrorHelper.isArrangedForSpatial(canvasID: canvasID) {
+                self.rearrangeAttempts = 0
+            } else if self.rearrangeAttempts < 3 {
+                self.rearrangeAttempts += 1
+                self.applySpatialLayout(canvasID: canvasID, glassesID: glassesID)
+                self.scheduleDisplayCheck(canvasID: canvasID, glassesID: glassesID)
+            }
+        }
+        displayCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: check)
+    }
+
     private func disableSpatialMode() {
+        displayCheck?.cancel()
+        displayCheck = nil
+        if let observer = displayObserver {
+            NotificationCenter.default.removeObserver(observer)
+            displayObserver = nil
+        }
+        unregisterHotKeys()
+
         spatialRenderer?.stop()
         spatialRenderer = nil
         spatialTracker = nil
@@ -336,6 +463,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settings.spatialMode = false
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            // Back to the user's own display arrangement and mirroring
+            if self?.isSpatialActive == false { CGRestorePermanentDisplayConfiguration() }
             self?.updateIcon()
             self?.buildMenu()
         }
@@ -346,6 +475,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Spatial Settings Actions
+
+    @objc private func changeDisplaySize(_ sender: NSMenuItem) {
+        settings.spatialDisplaySize = Double(sender.tag) / 100
+        spatialTracker?.displaySize = CGFloat(settings.spatialDisplaySize)
+        buildMenu()
+    }
+
+    @objc private func changeSpatialResolution(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let resolution = SpatialResolution(rawValue: raw),
+              resolution != settings.spatialResolution else { return }
+        settings.spatialResolution = resolution
+        buildMenu()
+        // The virtual display has to be recreated
+        if isSpatialActive {
+            disableSpatialMode()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, !self.isSpatialActive, !self.displayManager.isActive else { return }
+                self.enableSpatialMode()
+            }
+        }
+    }
 
     @objc private func changeSensitivity(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
@@ -414,15 +565,52 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Global Hotkey
+    // MARK: - Global Hotkeys
 
-    private func setupRecenterHotkey() {
-        globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // Cmd+Shift+R (keyCode 15 = R)
-            if event.modifierFlags.contains([.command, .shift]) && event.keyCode == 15 {
-                self?.recenterSpatial()
+    // Carbon hotkeys work without the Accessibility permission that a global
+    // NSEvent key monitor needs. They are only registered while spatial mode is active.
+    private func installHotKeyHandler() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            var hotKey = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKey)
+            let app = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
+            let id = hotKey.id
+            DispatchQueue.main.async {
+                if id == 1 {
+                    app.recenterSpatial()
+                } else if app.isSpatialActive {
+                    app.disableSpatialMode()
+                }
+            }
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
+    }
+
+    private func registerHotKeys() {
+        unregisterHotKeys()
+        let keys: [(UInt32, Int, Int)] = [
+            (1, kVK_ANSI_R, cmdKey | shiftKey),                 // recenter
+            (2, kVK_ANSI_X, cmdKey | shiftKey),                 // leave spatial mode
+        ]
+        for (id, key, modifiers) in keys {
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(key), UInt32(modifiers),
+                                             EventHotKeyID(signature: 0x55585245, id: id),
+                                             GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref {
+                hotKeys.append(ref)
+            } else {
+                print("[Spatial] Hotkey \(id) could not be registered: \(status)")
             }
         }
+    }
+
+    private func unregisterHotKeys() {
+        hotKeys.forEach { UnregisterEventHotKey($0) }
+        hotKeys = []
     }
 
     // MARK: - Icon

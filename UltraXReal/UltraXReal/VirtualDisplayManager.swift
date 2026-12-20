@@ -63,13 +63,32 @@ final class VirtualDisplayManager: ObservableObject {
 
     /// Create a large virtual canvas for spatial mode.
     /// Physical size capped at 597×336mm for ScreenCaptureKit compatibility.
-    func enableSpatialCanvas(width: UInt32 = 3840, height: UInt32 = 2160) {
+    func enableSpatialCanvas(width: UInt32, height: UInt32) {
         guard !isActive else { return }
         lastError = nil
 
         displayQueue.async { [weak self] in
             self?.createSpatialDisplay(width: width, height: height)
         }
+    }
+
+    /// macOS may bring the canvas up in a smaller default mode; switch to full resolution.
+    @discardableResult
+    func activateSpatialCanvasMode(width: Int, height: Int) -> Bool {
+        guard let id = currentDisplayID else { return false }
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []
+        guard let mode = modes.first(where: {
+            $0.width == width && $0.height == height && $0.pixelWidth == width
+        }) else {
+            print("[Spatial] Canvas mode \(width)x\(height) not available")
+            return false
+        }
+        let err = CGDisplaySetDisplayMode(id, mode, nil)
+        if err != .success {
+            print("[Spatial] Failed to set canvas mode: \(err.rawValue)")
+        }
+        return err == .success
     }
 
     private func createSpatialDisplay(width: UInt32, height: UInt32) {

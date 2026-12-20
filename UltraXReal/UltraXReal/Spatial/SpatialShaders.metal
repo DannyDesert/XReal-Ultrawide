@@ -1,9 +1,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct ViewportUniforms {
-    float2 viewportOrigin;  // Top-left of crop rect, normalized [0,1]
-    float2 viewportSize;    // Size of crop rect, normalized [0,1]
+struct SpatialUniforms {
+    float3x3 headRotation;     // head frame -> reference frame
+    float2 tanHalfFOV;         // half extent of the view at distance 1
+    float2 displayHalfExtent;  // half extent of the display at distance 1
 };
 
 struct VertexOut {
@@ -26,15 +27,66 @@ vertex VertexOut spatialVertex(uint vertexID [[vertex_id]]) {
     return out;
 }
 
-// Samples a viewport sub-region of the canvas texture
+// Catmull-Rom filter in 9 bilinear taps. Unlike plain bilinear sampling, text does not
+// alternate between sharp and blurred while the display moves by fractions of a pixel.
+static float3 sampleSharp(texture2d<float> tex, sampler s, float2 uv) {
+    float2 size = float2(tex.get_width(), tex.get_height());
+    float2 pos = uv * size;
+    float2 center = floor(pos - 0.5) + 0.5;
+    float2 f = pos - center;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+
+    float2 uvs[3] = { (center - 1.0) / size, (center + w2 / w12) / size, (center + 2.0) / size };
+    float2 weights[3] = { w0, w12, w3 };
+
+    float3 color = 0.0;
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < 3; x++) {
+            color += tex.sample(s, float2(uvs[x].x, uvs[y].y)).rgb * weights[x].x * weights[y].y;
+        }
+    }
+    return saturate(color);
+}
+
+// Casts a view ray per pixel onto the display, a plane at distance 1 that is fixed in
+// space. Frames are x forward, y right, z down.
 fragment float4 spatialFragment(
     VertexOut in [[stage_in]],
     texture2d<float> canvasTexture [[texture(0)]],
-    constant ViewportUniforms &uniforms [[buffer(0)]]
+    constant SpatialUniforms &uniforms [[buffer(0)]]
 ) {
-    // Map output texcoord [0,1] to the viewport region on the canvas
-    float2 sampleCoord = uniforms.viewportOrigin + in.texCoord * uniforms.viewportSize;
-
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    return canvasTexture.sample(s, sampleCoord);
+
+    float2 view = (in.texCoord * 2.0 - 1.0) * uniforms.tanHalfFOV;
+    float3 ray = uniforms.headRotation * float3(1.0, view.x, view.y);
+    float2 hit = ray.yz / max(ray.x, 1e-4);
+    float2 uv = hit / uniforms.displayHalfExtent * 0.5 + 0.5;
+    float2 dx = dfdx(uv);
+    float2 dy = dfdy(uv);
+
+    // Fade the border over a few pixels instead of cutting it off, so it does not flicker
+    float2 pixel = max(sqrt(dx * dx + dy * dy), 1e-6);
+    float2 inside = min(uv, 1.0 - uv) / pixel;
+    float coverage = smoothstep(0.0, 4.0, min(inside.x, inside.y));
+    if (ray.x <= 0.0 || coverage <= 0.0) {
+        return float4(0, 0, 0, 1);
+    }
+
+    float2 footprint = pixel * float2(canvasTexture.get_width(), canvasTexture.get_height());
+    float3 color;
+    if (max(footprint.x, footprint.y) > 1.2) {
+        // Display is shown smaller than its resolution: average to avoid shimmer
+        color = (canvasTexture.sample(s, uv + 0.125 * dx + 0.375 * dy).rgb +
+                 canvasTexture.sample(s, uv - 0.125 * dx - 0.375 * dy).rgb +
+                 canvasTexture.sample(s, uv + 0.375 * dx - 0.125 * dy).rgb +
+                 canvasTexture.sample(s, uv - 0.375 * dx + 0.125 * dy).rgb) * 0.25;
+    } else {
+        color = sampleSharp(canvasTexture, s, uv);
+    }
+    return float4(color * coverage, 1.0);
 }

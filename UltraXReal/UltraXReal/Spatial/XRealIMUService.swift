@@ -40,8 +40,9 @@ final class XRealIMUService: ObservableObject {
     }
 
     /// Open the HID connection and start reading IMU data on a background thread.
-    func start() {
-        guard !isRunning else { return }
+    /// Returns false if the device could not be opened.
+    func start() -> Bool {
+        guard !isRunning else { return true }
 
         device = UnsafeMutablePointer<device_imu_type>.allocate(capacity: 1)
         device!.initialize(to: device_imu_type())
@@ -62,7 +63,7 @@ final class XRealIMUService: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 self?.isConnected = false
             }
-            return
+            return false
         }
 
         isRunning = true
@@ -74,6 +75,7 @@ final class XRealIMUService: ObservableObject {
         readQueue?.async { [weak self] in
             self?.readLoop()
         }
+        return true
     }
 
     /// Stop reading and close the HID connection.
@@ -81,6 +83,8 @@ final class XRealIMUService: ObservableObject {
         isRunning = false
 
         if let dev = device {
+            // Let the read loop finish (at most one read timeout) before freeing the device
+            readQueue?.sync {}
             device_imu_close(dev)
             dev.deallocate()
             device = nil

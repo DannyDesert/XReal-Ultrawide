@@ -72,6 +72,34 @@ enum DisplayMirrorHelper {
         return completeErr == .success
     }
 
+    /// Place the spatial canvas right next to the main display and move the glasses out of
+    /// the way (touching only the canvas corner). The glasses are covered by the output
+    /// window, so the mouse must not have to cross them. Reverts when the app quits.
+    @discardableResult
+    static func arrangeForSpatial(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+
+        let main = CGDisplayBounds(CGMainDisplayID())
+        let canvas = CGDisplayBounds(canvasID)
+        let x = Int32(main.maxX), y = Int32(main.minY)
+        guard CGMainDisplayID() != canvasID, CGMainDisplayID() != glassesID,
+              CGConfigureDisplayOrigin(config, canvasID, x, y) == .success,
+              CGConfigureDisplayOrigin(config, glassesID, x + Int32(canvas.width), y + Int32(canvas.height)) == .success
+        else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
+    }
+
+    /// Whether the canvas touches the main display, i.e. the glasses are not in between.
+    static func isArrangedForSpatial(canvasID: CGDirectDisplayID) -> Bool {
+        let main = CGDisplayBounds(CGMainDisplayID())
+        let canvas = CGDisplayBounds(canvasID)
+        return canvas.minX == main.maxX && canvas.minY == main.minY
+    }
+
     /// Remove mirroring from a display.
     @discardableResult
     static func unmirror(displayID: CGDirectDisplayID) -> Bool {

@@ -5,11 +5,13 @@ import CoreMedia
 import CoreVideo
 import ScreenCaptureKit
 import Combine
+import simd
 
-/// Viewport uniform data passed to the Metal fragment shader.
-struct ViewportUniforms {
-    var viewportOrigin: SIMD2<Float>  // normalized [0,1]
-    var viewportSize: SIMD2<Float>    // normalized [0,1]
+/// Data passed to the Metal fragment shader (layout must match SpatialShaders.metal).
+struct SpatialUniforms {
+    var headRotation: simd_float3x3     // head frame → reference frame
+    var tanHalfFOV: SIMD2<Float>        // half extent of the view at distance 1
+    var displayHalfExtent: SIMD2<Float> // half extent of the display at distance 1
 }
 
 /// Captures the virtual display via ScreenCaptureKit, applies head-tracking
@@ -18,6 +20,11 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var fps: Int = 0
+
+    /// Called on the main queue when rendering could not be started.
+    var onFailure: ((String) -> Void)?
+
+    private var screenObserver: NSObjectProtocol?
 
     private let virtualDisplayID: CGDirectDisplayID
     private let spatialTracker: SpatialTracker
@@ -30,6 +37,8 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
     // Display output
     private var outputWindow: NSWindow?
+    private var outputDisplayID: CGDirectDisplayID?
+    private var cursorWasOnCanvas = false
     private var metalView: MTKView!
 
     // Screen capture
@@ -47,8 +56,12 @@ final class SpatialRenderer: NSObject, ObservableObject {
     // Canvas dimensions
     let canvasWidth: Int
     let canvasHeight: Int
-    let viewportWidth: Int = 1920
-    let viewportHeight: Int = 1080
+
+    /// Field of view of the glasses: 46° diagonal at 16:9, i.e. 40.6° horizontally.
+    private let tanHalfFOV: SIMD2<Float> = {
+        let x = tan(Float(40.6 / 2) * .pi / 180)
+        return SIMD2(x, x * 9 / 16)
+    }()
 
     init(virtualDisplayID: CGDirectDisplayID,
          spatialTracker: SpatialTracker,
@@ -72,11 +85,13 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
         guard setupMetal() else {
             print("[Renderer] Failed to set up Metal")
+            reportFailure("Metal could not be initialized.")
             return
         }
 
         guard setupOutputWindow() else {
             print("[Renderer] Failed to find XReal Air display for output")
+            reportFailure("The XReal Air display was not found.")
             return
         }
 
@@ -89,7 +104,14 @@ final class SpatialRenderer: NSObject, ObservableObject {
                 }
             } catch {
                 print("[Renderer] Failed to start capture: \(error)")
+                reportFailure("Screen capture could not be started: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func reportFailure(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onFailure?(message)
         }
     }
 
@@ -97,6 +119,11 @@ final class SpatialRenderer: NSObject, ObservableObject {
         isRunning = false
         fpsTimer?.invalidate()
         fpsTimer = nil
+
+        if let observer = screenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenObserver = nil
+        }
 
         stream?.stopCapture { _ in }
         stream = nil
@@ -157,11 +184,13 @@ final class SpatialRenderer: NSObject, ObservableObject {
             return false
         }
 
+        outputDisplayID = xrealScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+
         metalView = MTKView(frame: CGRect(origin: .zero, size: xrealScreen.frame.size),
                             device: metalDevice)
         metalView.delegate = self
         metalView.framebufferOnly = true
-        metalView.preferredFramesPerSecond = 60
+        metalView.preferredFramesPerSecond = max(60, xrealScreen.maximumFramesPerSecond)
         metalView.colorPixelFormat = .bgra8Unorm
         metalView.isPaused = false
         metalView.enableSetNeedsDisplay = false
@@ -170,15 +199,30 @@ final class SpatialRenderer: NSObject, ObservableObject {
             contentRect: xrealScreen.frame,
             styleMask: [.borderless],
             backing: .buffered,
-            defer: false,
-            screen: xrealScreen
+            defer: false
         )
+        // Don't pass `screen:` above: it makes contentRect relative to that screen,
+        // which would apply the screen's origin twice and miss the glasses.
+        outputWindow?.setFrame(xrealScreen.frame, display: false)
         outputWindow?.level = .screenSaver
         outputWindow?.isOpaque = true
         outputWindow?.backgroundColor = .black
         outputWindow?.contentView = metalView
         outputWindow?.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         outputWindow?.makeKeyAndOrderFront(nil)
+
+        // Follow the glasses when the display arrangement changes
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // Only ever follow the glasses themselves, never another monitor
+            guard let self, let screen = NSScreen.screens.first(where: {
+                $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == self.outputDisplayID
+            }) else { return }
+            self.outputWindow?.setFrame(screen.frame, display: true)
+        }
 
         return true
     }
@@ -222,7 +266,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
         config.height = canvasHeight
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.queueDepth = 3
+        config.queueDepth = 5
         config.showsCursor = true
 
         stream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -270,7 +314,30 @@ extension SpatialRenderer: SCStreamDelegate {
 extension SpatialRenderer: MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    /// The output window covers the glasses' own desktop, so a cursor there could not click
+    /// anything. Carry it across to the display on the other side. It must never be sent
+    /// back where it came from: if the glasses sit between two displays, that traps it.
+    private func keepCursorOffGlasses() {
+        guard let glasses = outputDisplayID,
+              let cursor = CGEvent(source: nil)?.location else { return }
+        let canvas = CGDisplayBounds(virtualDisplayID)
+        guard CGDisplayBounds(glasses).contains(cursor) else {
+            cursorWasOnCanvas = canvas.contains(cursor)
+            return
+        }
+        let mainID = CGMainDisplayID()
+        let target = cursorWasOnCanvas && mainID != glasses ? CGDisplayBounds(mainID) : canvas
+        guard target.width > 1 else { return }
+        CGWarpMouseCursorPosition(CGPoint(
+            x: min(max(cursor.x, target.minX + 1), target.maxX - 2),
+            y: min(max(cursor.y, target.minY + 1), target.maxY - 2)
+        ))
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
     func draw(in view: MTKView) {
+        keepCursorOffGlasses()
+
         guard let drawable = view.currentDrawable,
               let descriptor = view.currentRenderPassDescriptor else { return }
 
@@ -295,20 +362,11 @@ extension SpatialRenderer: MTKViewDelegate {
               let cvTex = cvTexture,
               let texture = CVMetalTextureGetTexture(cvTex) else { return }
 
-        // Compute viewport uniforms from spatial tracker state
         let state = spatialTracker.state
-
-        let canvasW = Float(canvasWidth)
-        let canvasH = Float(canvasHeight)
-        let zoomedW = Float(viewportWidth) / Float(state.zoomLevel)
-        let zoomedH = Float(viewportHeight) / Float(state.zoomLevel)
-
-        let originX = Float(state.viewportOffset.x) / canvasW
-        let originY = Float(state.viewportOffset.y) / canvasH
-
-        var uniforms = ViewportUniforms(
-            viewportOrigin: SIMD2<Float>(originX, originY),
-            viewportSize: SIMD2<Float>(zoomedW / canvasW, zoomedH / canvasH)
+        var uniforms = SpatialUniforms(
+            headRotation: simd_float3x3(state.orientation),
+            tanHalfFOV: tanHalfFOV,
+            displayHalfExtent: tanHalfFOV * Float(state.displaySize)
         )
 
         // Render
@@ -319,10 +377,15 @@ extension SpatialRenderer: MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentTexture(texture, index: 0)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ViewportUniforms>.size, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SpatialUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 
+        // Keep the captured frame alive until the GPU is done, otherwise ScreenCaptureKit
+        // may reuse its memory while it is being drawn.
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime((cvTex, pixelBuffer)) {}
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
 

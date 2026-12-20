@@ -29,6 +29,7 @@
 #include "FusionAxes.h"
 #include "FusionMath.h"
 #include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,7 +207,49 @@ static bool recv_payload_msg(device_imu_type *device, uint8_t msgid, uint8_t len
 	return true;
 }
 
-// json-c calibration helpers removed — using device defaults + Madgwick convergence
+#define MAX_CALIBRATION_SIZE (1024 * 1024)
+
+// Minimal replacement for json-c: reads the three numbers of `key: [x, y, z]`.
+static bool parse_json_vector(const char *json, const char *key, FusionVector *out)
+{
+	const char *p = strstr(json, key);
+	if (!p)
+	{
+		return false;
+	}
+
+	p += strlen(key);
+	p += strspn(p, " \t\r\n:");
+	if (*p != '[')
+	{
+		return false;
+	}
+	p++;
+
+	FusionVector result;
+	for (int i = 0; i < 3; i++)
+	{
+		char *end;
+		result.array[i] = strtof(p, &end);
+		if (end == p || !isfinite(result.array[i]))
+		{
+			return false;
+		}
+		p = end + strspn(end, " \t\r\n,");
+	}
+
+	*out = result;
+	return true;
+}
+
+// Drop samples still queued after stopping the stream, they would be mistaken for replies.
+static void drain_stream(device_imu_type *device)
+{
+	uint8_t discard[MAX_PACKET_SIZE];
+	for (int i = 0; i < 2000 && hid_read_timeout(device->handle, discard, sizeof(discard), 50) > 0; i++)
+	{
+	}
+}
 
 device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_callback callback)
 {
@@ -283,7 +326,7 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 		return DEVICE_IMU_ERROR_PAYLOAD_FAILED;
 	}
 
-	device_imu_clear(device);
+	drain_stream(device);
 
 	if (!send_payload_msg(device, DEVICE_IMU_MSG_GET_STATIC_ID, 0, NULL))
 	{
@@ -310,15 +353,15 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 		return DEVICE_IMU_ERROR_PAYLOAD_FAILED;
 	}
 
-	// Read calibration data from device but skip JSON parsing (no json-c dependency).
-	// The Madgwick AHRS filter converges within seconds using identity calibration.
+	// Read the factory calibration (JSON). Only the sensor biases are used: without the
+	// gyroscope bias, yaw drifts by about one degree per second.
 	uint32_t calibration_len = 0;
-	if (recv_payload_msg(device, DEVICE_IMU_MSG_GET_CAL_DATA_LENGTH, 4, (uint8_t *)&calibration_len))
+	if (recv_payload_msg(device, DEVICE_IMU_MSG_GET_CAL_DATA_LENGTH, 4, (uint8_t *)&calibration_len) &&
+			calibration_len > 0 && calibration_len <= MAX_CALIBRATION_SIZE)
 	{
-		// Drain calibration segments from device to keep protocol in sync
+		char *json = calloc(1, calibration_len + 1);
 		uint32_t position = 0;
-		uint8_t discard_buf[56];
-		while (position < calibration_len)
+		while (json && position < calibration_len)
 		{
 			const uint32_t remaining = (calibration_len - position);
 
@@ -329,14 +372,34 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 
 			const uint8_t next = (remaining > 56 ? 56 : remaining);
 
-			if (!recv_payload_msg(device, DEVICE_IMU_MSG_CAL_DATA_GET_NEXT_SEGMENT, next, discard_buf))
+			if (!recv_payload_msg(device, DEVICE_IMU_MSG_CAL_DATA_GET_NEXT_SEGMENT, next, (uint8_t *)json + position))
 			{
 				break;
 			}
 
 			position += next;
 		}
-		// Calibration data discarded — using reset (identity) calibration
+
+		if (json && position == calibration_len && device->calibration)
+		{
+			if (!parse_json_vector(json, "\"gyro_bias\"", &device->calibration->gyroscopeOffset))
+			{
+				device_imu_error("No gyroscope bias in calibration data");
+			}
+			if (!parse_json_vector(json, "\"accel_bias\"", &device->calibration->accelerometerOffset))
+			{
+				device_imu_error("No accelerometer bias in calibration data");
+			}
+		}
+		else
+		{
+			device_imu_error("Failed reading calibration data");
+		}
+		free(json);
+	}
+	else
+	{
+		device_imu_error("Failed reading calibration data length");
 	}
 
 	if (!send_payload_msg_signal(device, DEVICE_IMU_MSG_START_IMU_DATA, 0x1))
@@ -925,7 +988,9 @@ device_imu_error_type device_imu_read(device_imu_type *device, int timeout)
 		return DEVICE_IMU_ERROR_WRONG_SIGNATURE;
 	}
 
-	const uint64_t delta = timestamp - device->last_timestamp;
+	// The first sample has no predecessor; using the device uptime as the time step
+	// would rotate the initial orientation arbitrarily.
+	const uint64_t delta = device->last_timestamp ? timestamp - device->last_timestamp : 0;
 	const float deltaTime = (float)((double)delta / 1e9);
 
 	device->last_timestamp = timestamp;
