@@ -65,24 +65,24 @@ final class VirtualDisplayManager: ObservableObject {
 
     /// Create a large virtual canvas for spatial mode.
     /// Physical size capped at 597×336mm for ScreenCaptureKit compatibility.
-    func enableSpatialCanvas(width: UInt32, height: UInt32) {
+    func enableSpatialCanvas(width: UInt32, height: UInt32, pixelScale: UInt32) {
         guard !isActive else { return }
         lastError = nil
 
         isSpatialCanvas = true
         displayQueue.async { [weak self] in
-            self?.createSpatialDisplay(width: width, height: height)
+            self?.createSpatialDisplay(width: width, height: height, pixelScale: pixelScale)
         }
     }
 
     /// macOS may bring the canvas up in a smaller default mode; switch to full resolution.
     @discardableResult
-    func activateSpatialCanvasMode(width: Int, height: Int) -> Bool {
+    func activateSpatialCanvasMode(width: Int, height: Int, pixelScale: Int) -> Bool {
         guard let id = currentDisplayID else { return false }
         let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
         let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []
         guard let mode = modes.first(where: {
-            $0.width == width && $0.height == height && $0.pixelWidth == width
+            $0.width == width && $0.height == height && $0.pixelWidth == width * pixelScale
         }) else {
             print("[Spatial] Canvas mode \(width)x\(height) not available")
             return false
@@ -94,15 +94,15 @@ final class VirtualDisplayManager: ObservableObject {
         return err == .success
     }
 
-    private func createSpatialDisplay(width: UInt32, height: UInt32) {
+    private func createSpatialDisplay(width: UInt32, height: UInt32, pixelScale: UInt32) {
         let descriptor = CGVirtualDisplayDescriptor()
         descriptor.vendorID = 0x1234
         descriptor.productID = 0x5679  // Different product ID to distinguish from static mode
         descriptor.serialNum = 2
         descriptor.name = "UltraXReal Spatial"
         descriptor.sizeInMillimeters = CGSize(width: 597, height: 336)  // 27" equivalent, SCK-safe
-        descriptor.maxPixelsWide = width
-        descriptor.maxPixelsHigh = height
+        descriptor.maxPixelsWide = width * pixelScale
+        descriptor.maxPixelsHigh = height * pixelScale
         descriptor.queue = displayQueue
 
         guard let nativeMode = CGVirtualDisplayMode(
@@ -117,6 +117,7 @@ final class VirtualDisplayManager: ObservableObject {
 
         let settings = CGVirtualDisplaySettings()
         settings.modes = [nativeMode]
+        settings.hiDPI = pixelScale > 1 ? 1 : 0
 
         guard let display = CGVirtualDisplay(descriptor: descriptor) else {
             DispatchQueue.main.async { [weak self] in

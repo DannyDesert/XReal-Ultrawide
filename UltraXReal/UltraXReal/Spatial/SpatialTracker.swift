@@ -94,6 +94,10 @@ enum SpatialResolution: String, CaseIterable {
 
     var height: Int { width * 9 / 16 }
 
+    /// Canvas pixels per point. Full HD matches the panel of the glasses, so it is drawn
+    /// with twice the density: otherwise thin text flickers with every tiny head movement.
+    var pixelScale: Int { self == .fullHD ? 2 : 1 }
+
     var label: String {
         switch self {
         case .fullHD: return "1920x1080 (large text)"

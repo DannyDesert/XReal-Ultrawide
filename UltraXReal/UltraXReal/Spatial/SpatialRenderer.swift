@@ -168,7 +168,9 @@ final class SpatialRenderer: NSObject, ObservableObject {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertexFn
         descriptor.fragmentFunction = fragmentFn
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        // sRGB formats make the shader filter in linear light, which keeps the brightness of
+        // thin lines constant while they move
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
 
         do {
             pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
@@ -195,7 +197,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
         metalView.delegate = self
         metalView.framebufferOnly = true
         metalView.preferredFramesPerSecond = max(60, xrealScreen.maximumFramesPerSecond)
-        metalView.colorPixelFormat = .bgra8Unorm
+        metalView.colorPixelFormat = .bgra8Unorm_srgb
         metalView.isPaused = false
         metalView.enableSetNeedsDisplay = false
 
@@ -364,7 +366,7 @@ extension SpatialRenderer: MTKViewDelegate {
         var cvTexture: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
             nil, textureCache, pixelBuffer, nil,
-            .bgra8Unorm, width, height, 0, &cvTexture
+            .bgra8Unorm_srgb, width, height, 0, &cvTexture
         )
 
         guard status == kCVReturnSuccess,

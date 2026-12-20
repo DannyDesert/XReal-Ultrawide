@@ -47,6 +47,7 @@
 @interface CGVirtualDisplaySettings : NSObject
 
 @property (copy) NSArray<CGVirtualDisplayMode *> *modes;
+@property (assign) unsigned int hiDPI;
 
 @end
 

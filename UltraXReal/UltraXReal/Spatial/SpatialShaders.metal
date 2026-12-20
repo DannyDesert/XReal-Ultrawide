@@ -80,11 +80,19 @@ fragment float4 spatialFragment(
     float2 footprint = pixel * float2(canvasTexture.get_width(), canvasTexture.get_height());
     float3 color;
     if (max(footprint.x, footprint.y) > 1.2) {
-        // Display is shown smaller than its resolution: average to avoid shimmer
-        color = (canvasTexture.sample(s, uv + 0.125 * dx + 0.375 * dy).rgb +
-                 canvasTexture.sample(s, uv - 0.125 * dx - 0.375 * dy).rgb +
-                 canvasTexture.sample(s, uv + 0.375 * dx - 0.125 * dy).rgb +
-                 canvasTexture.sample(s, uv - 0.375 * dx + 0.125 * dy).rgb) * 0.25;
+        // More canvas than glasses pixels: weighted average over the area of about two
+        // output pixels, so that thin lines keep their brightness at every position
+        float total = 0.0;
+        color = 0.0;
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                float2 o = (float2(x, y) - 1.5) * 0.45;
+                float w = exp(-dot(o, o) * 4.0);
+                color += canvasTexture.sample(s, uv + o.x * dx + o.y * dy).rgb * w;
+                total += w;
+            }
+        }
+        color /= total;
     } else {
         color = sampleSharp(canvasTexture, s, uv);
     }

@@ -157,6 +157,18 @@ extern "C"
 
 		device_imu_event_callback callback;
 		device_imu_calibration_type *calibration;
+
+		// Remaining gyroscope bias after factory calibration (deg/s; roll, pitch, yaw).
+		// Learned while the glasses lie still; may be preset after device_imu_open().
+		float gyro_correction[3];
+		uint32_t gyro_correction_updates;
+
+		// State of the stillness detection
+		double still_sum[3];
+		double still_square_sum[3];
+		float still_previous[3];
+		uint32_t still_samples;
+		uint32_t still_windows;
 	};
 
 	typedef struct device_imu_t device_imu_type;

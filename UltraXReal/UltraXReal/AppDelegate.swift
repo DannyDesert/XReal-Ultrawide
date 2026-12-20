@@ -117,6 +117,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         mainItem.state = settings.spatialAsMainDisplay ? .on : .off
         spatialMenu.addItem(mainItem)
 
+        let calibrateItem = NSMenuItem(title: "Calibrate Tracking…", action: #selector(calibrateTracking), keyEquivalent: "")
+        calibrateItem.target = self
+        spatialMenu.addItem(calibrateItem)
+
         // Display size
         let sizeMenu = NSMenu()
         for percent in [75, 100, 125, 150, 200] {
@@ -319,9 +323,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Every pair of glasses has its own sensor error: offer the calibration once
+        if let serial = XRealIMUService.connectedSerial(),
+           XRealIMUService.storedGyroCorrection(serial: serial) == nil,
+           !UserDefaults.standard.bool(forKey: "calibrationOffered.\(serial)") {
+            DispatchQueue.main.async { [weak self] in
+                self?.offerCalibration(serial: serial)
+            }
+            return
+        }
+
         // 1. Create large canvas virtual display
         let resolution = settings.spatialResolution
-        displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height))
+        displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height),
+                                           pixelScale: UInt32(resolution.pixelScale))
 
         // 2. Wait for display, then set up the spatial pipeline
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -361,8 +376,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let renderer = SpatialRenderer(
                 virtualDisplayID: virtualID,
                 spatialTracker: tracker,
-                canvasWidth: resolution.width,
-                canvasHeight: resolution.height
+                canvasWidth: resolution.width * resolution.pixelScale,
+                canvasHeight: resolution.height * resolution.pixelScale
             )
             renderer.onFailure = { [weak self] message in
                 self?.failSpatialMode(message)
@@ -398,6 +413,73 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func offerCalibration(serial: String) {
+        let alert = NSAlert()
+        alert.messageText = "Calibrate these glasses?"
+        alert.informativeText = "This takes about 10 seconds and keeps the display from drifting sideways. It is only needed once per pair of glasses."
+        alert.addButton(withTitle: "Calibrate")
+        alert.addButton(withTitle: "Skip")
+        NSApp.activate(ignoringOtherApps: true)
+        let calibrate = alert.runModal() == .alertFirstButtonReturn
+        UserDefaults.standard.set(true, forKey: "calibrationOffered.\(serial)")
+        if calibrate {
+            calibrateTracking()
+        } else {
+            enableSpatialMode()
+        }
+    }
+
+    /// Learn the gyroscope error while the glasses lie on a table.
+    @objc private func calibrateTracking() {
+        // The sensor can only be opened once, and the laptop panel has to be visible
+        if isSpatialActive { disableSpatialMode() }
+
+        let imu = XRealIMUService()
+        guard imu.start(useStoredCorrection: false) else {
+            showMessage("Calibration not possible", "The head tracking sensor could not be opened. Are the glasses connected?")
+            return
+        }
+
+        let progress = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 230, height: 20))
+        progress.isIndeterminate = false
+        progress.maxValue = 3
+        let alert = NSAlert()
+        alert.messageText = "Lay the glasses on a table"
+        alert.informativeText = "Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 10 seconds."
+        alert.accessoryView = progress
+        alert.addButton(withTitle: "Cancel")
+
+        // A run loop timer, because the main queue may be blocked by the modal alert
+        let timer = Timer(timeInterval: 0.2, repeats: true) { _ in
+            progress.doubleValue = Double(imu.correctionUpdates)
+            if imu.correctionUpdates >= 3 { NSApp.stopModal(withCode: .OK) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        NSApp.activate(ignoringOtherApps: true)
+        let done = alert.runModal() == .OK
+        timer.invalidate()
+        alert.window.orderOut(nil)
+        imu.stop()
+        guard done else { return }
+
+        let finished = NSAlert()
+        finished.messageText = "Calibration finished"
+        finished.informativeText = "Put the glasses on before you start spatial mode."
+        finished.addButton(withTitle: "Start Spatial Mode")
+        finished.addButton(withTitle: "Later")
+        if finished.runModal() == .alertFirstButtonReturn, !displayManager.isActive {
+            enableSpatialMode()
+        }
+    }
+
+    private func showMessage(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     private func failSpatialMode(_ message: String) {
         disableSpatialMode()
         let alert = NSAlert()
@@ -422,7 +504,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applySpatialLayout(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
         let resolution = settings.spatialResolution
-        displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height)
+        displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height,
+                                                 pixelScale: resolution.pixelScale)
         let arranged = settings.spatialAsMainDisplay
             ? DisplayMirrorHelper.arrangeAsMain(canvasID: canvasID, glassesID: glassesID)
             : DisplayMirrorHelper.arrangeForSpatial(canvasID: canvasID, glassesID: glassesID)

@@ -353,8 +353,8 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 		return DEVICE_IMU_ERROR_PAYLOAD_FAILED;
 	}
 
-	// Read the factory calibration (JSON). Only the sensor biases are used: without the
-	// gyroscope bias, yaw drifts by about one degree per second.
+	// Read the factory calibration (JSON). Only the sensor biases are used. The
+	// gyroscope bias is up to about one degree per second, depending on the axis.
 	uint32_t calibration_len = 0;
 	if (recv_payload_msg(device, DEVICE_IMU_MSG_GET_CAL_DATA_LENGTH, 4, (uint8_t *)&calibration_len) &&
 			calibration_len > 0 && calibration_len <= MAX_CALIBRATION_SIZE)
@@ -410,13 +410,7 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 
 	const uint32_t SAMPLE_RATE = 1000;
 
-	device->offset = malloc(sizeof(FusionOffset));
 	device->ahrs = malloc(sizeof(FusionAhrs));
-
-	if (device->offset)
-	{
-		FusionOffsetInitialise((FusionOffset *)device->offset, SAMPLE_RATE);
-	}
 
 	FusionAhrsInitialise((FusionAhrs *)device->ahrs);
 
@@ -928,6 +922,54 @@ device_imu_error_type device_imu_calibrate(device_imu_type *device, uint32_t ite
 	return DEVICE_IMU_ERROR_NO_ERROR;
 }
 
+#define STILL_WINDOW 1000         // samples, one second
+#define STILL_WINDOWS_REQUIRED 5  // consecutive still windows before learning
+#define STILL_MAX_DEVIATION 0.12  // deg/s, sensor noise is 0.06, a resting head above 0.4
+#define STILL_MAX_CHANGE 0.03f    // deg/s between consecutive windows
+#define STILL_MAX_BIAS 0.75f      // deg/s
+
+// Learns the remaining gyroscope bias, but only while the glasses lie still on a surface.
+// Adapting it while they are worn mistakes slow head movements for bias and causes drift.
+static void update_gyro_correction(device_imu_type *device, const FusionVector *gyroscope)
+{
+	for (int i = 0; i < 3; i++)
+	{
+		const double value = gyroscope->array[i];
+		device->still_sum[i] += value;
+		device->still_square_sum[i] += value * value;
+	}
+	if (++device->still_samples < STILL_WINDOW)
+	{
+		return;
+	}
+
+	bool still = true;
+	float mean[3];
+	for (int i = 0; i < 3; i++)
+	{
+		const double m = device->still_sum[i] / STILL_WINDOW;
+		const double variance = device->still_square_sum[i] / STILL_WINDOW - m * m;
+		mean[i] = (float)m;
+		still = still && variance < STILL_MAX_DEVIATION * STILL_MAX_DEVIATION && fabsf(mean[i]) < STILL_MAX_BIAS;
+		still = still && (device->still_windows == 0 || fabsf(mean[i] - device->still_previous[i]) < STILL_MAX_CHANGE);
+		device->still_previous[i] = mean[i];
+		device->still_sum[i] = 0.0;
+		device->still_square_sum[i] = 0.0;
+	}
+	device->still_samples = 0;
+	device->still_windows = still ? device->still_windows + 1 : 0;
+
+	if (device->still_windows >= STILL_WINDOWS_REQUIRED)
+	{
+		const float weight = device->gyro_correction_updates ? 0.2f : 1.0f;
+		for (int i = 0; i < 3; i++)
+		{
+			device->gyro_correction[i] += (mean[i] - device->gyro_correction[i]) * weight;
+		}
+		device->gyro_correction_updates++;
+	}
+}
+
 device_imu_error_type device_imu_read(device_imu_type *device, int timeout)
 {
 	if (!device)
@@ -1007,9 +1049,10 @@ device_imu_error_type device_imu_read(device_imu_type *device, int timeout)
 	readIMU_from_packet(&packet, &gyroscope, &accelerometer, &magnetometer);
 	apply_calibration(device, &gyroscope, &accelerometer, &magnetometer);
 
-	if (device->offset)
+	update_gyro_correction(device, &gyroscope);
+	for (int i = 0; i < 3; i++)
 	{
-		gyroscope = FusionOffsetUpdate((FusionOffset *)device->offset, gyroscope);
+		gyroscope.array[i] -= device->gyro_correction[i];
 	}
 
 #ifndef NDEBUG
