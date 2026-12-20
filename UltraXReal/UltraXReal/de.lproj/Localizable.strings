@@ -50,7 +50,7 @@
 "The head tracking sensor could not be opened. Unplug the glasses, plug them in again and try once more." = "Der Bewegungssensor der Brille ließ sich nicht öffnen. Zieh die Brille ab, steck sie wieder an und versuche es noch einmal.";
 "The head tracking sensor could not be opened. Are the glasses connected?" = "Der Bewegungssensor der Brille ließ sich nicht öffnen. Ist die Brille angeschlossen?";
 "Calibrate these glasses?" = "Diese Brille kalibrieren?";
-"This takes about 10 seconds and keeps the picture from drifting sideways. It is only needed once per pair of glasses." = "Das dauert etwa 10 Sekunden und verhindert, dass das Bild zur Seite wandert. Es ist nur einmal pro Brille nötig.";
+"This takes about 15 seconds and keeps the picture from drifting sideways. It is only needed once per pair of glasses." = "Das dauert etwa 15 Sekunden und verhindert, dass das Bild zur Seite wandert. Es ist nur einmal pro Brille nötig.";
 "Calibrate" = "Kalibrieren";
 "Skip" = "Überspringen";
 "Cancel" = "Abbrechen";
@@ -58,7 +58,7 @@
 "Reset" = "Zurücksetzen";
 "Calibration not possible" = "Kalibrierung nicht möglich";
 "Lay the glasses on a table" = "Leg die Brille auf einen Tisch";
-"Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 10 seconds." = "Lass sie angeschlossen und berühre weder Brille noch Tisch. Die Kalibrierung startet von selbst und dauert etwa 10 Sekunden.";
+"Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 15 seconds." = "Lass sie angeschlossen und berühre weder Brille noch Tisch. Die Kalibrierung startet von selbst und dauert etwa 15 Sekunden.";
 "Calibration finished" = "Kalibrierung fertig";
 "Put the glasses on, then show your screen in them." = "Setz die Brille auf und zeig dann deinen Bildschirm darin an.";
 "Your screen could not be shown in the glasses" = "Dein Bildschirm konnte nicht in der Brille gezeigt werden";
@@ -87,7 +87,7 @@
 "Put on your glasses" = "Setz die Brille auf";
 "Plug the cable of the glasses into your Mac. It continues by itself." = "Steck das Kabel der Brille an deinen Mac. Danach geht es von selbst weiter.";
 "This is how your screen gets into the glasses. Nothing is saved or sent. Turn on UltraXReal in System Settings, then restart the app. The setup continues here." = "So kommt dein Bildschirm in die Brille. Dabei wird nichts gespeichert oder gesendet. Schalte UltraXReal in den Systemeinstellungen ein und starte die App dann neu. Danach geht es hier weiter.";
-"Keep them connected and do not touch them or the table. Calibration takes about 10 seconds and keeps the picture from drifting sideways." = "Lass sie angeschlossen und berühre weder Brille noch Tisch. Das Kalibrieren dauert etwa 10 Sekunden und verhindert, dass das Bild zur Seite wandert.";
+"Keep them connected and do not touch them or the table. Calibration takes about 15 seconds and keeps the picture from drifting sideways." = "Lass sie angeschlossen und berühre weder Brille noch Tisch. Das Kalibrieren dauert etwa 15 Sekunden und verhindert, dass das Bild zur Seite wandert.";
 "Your laptop can be dark while the glasses show your screen. These keys always work. Press both once to try them." = "Während die Brille deinen Bildschirm zeigt, kann der Laptop dunkel sein. Diese Tasten funktionieren dann immer. Drück beide einmal zur Probe.";
 "Look straight ahead and start. Your screen appears after a few seconds where you are looking." = "Schau geradeaus und starte. Nach ein paar Sekunden erscheint dein Bildschirm dort, wo du hinschaust.";
 "The head tracking sensor could not be opened. Unplug the glasses and plug them in again." = "Der Bewegungssensor der Brille ließ sich nicht öffnen. Zieh die Brille ab und steck sie wieder an.";

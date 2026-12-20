@@ -229,7 +229,7 @@ private struct SetupView: View {
         case .permission:
             return L("This is how your screen gets into the glasses. Nothing is saved or sent. Turn on UltraXReal in System Settings, then restart the app. The setup continues here.")
         case .calibrate:
-            return L("Keep them connected and do not touch them or the table. Calibration takes about 10 seconds and keeps the picture from drifting sideways.")
+            return L("Keep them connected and do not touch them or the table. Calibration takes about 15 seconds and keeps the picture from drifting sideways.")
         case .shortcuts:
             return L("Your laptop can be dark while the glasses show your screen. These keys always work. Press both once to try them.")
         case .ready:

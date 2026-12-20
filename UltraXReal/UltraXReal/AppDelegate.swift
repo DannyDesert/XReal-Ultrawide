@@ -27,6 +27,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var glassesBlank: GlassesBlank?
     /// Set while the displays are being restored or another mode is about to start.
     private var blankHeld = false
+    /// Identifies the running mode change; older ones stop when it changes.
+    private var currentTransition: UUID?
     private var tuningPanel: TrackingTuningPanel?
     private var setupGuide: SetupGuide?
 
@@ -349,51 +351,108 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        show(settings.glassesMode)
+    }
+
+    /// Show a glasses mode, starting from "laptop only" or switching from another glasses
+    /// mode. Only what differs is rebuilt: head tracking keeps running, and the canvas and the
+    /// renderer stay when both modes use the canvas.
+    private func show(_ mode: ViewMode) {
+        let wasActive = isSpatialActive
+        let transition = UUID()
+        currentTransition = transition
         isStarting = true
-        stopGlassesBlank()
-        let mode = settings.glassesMode
-        let resolution = settings.spatialResolution
+        settings.glassesMode = mode
+        updateIcon()
+
+        displayCheck?.cancel()
+        displayCheck = nil
+        if let observer = displayObserver {
+            NotificationCenter.default.removeObserver(observer)
+            displayObserver = nil
+        }
+        panelBlackout?.stop()
+        panelBlackout = nil
+
+        // The renderer only stays if it keeps capturing the same canvas
+        let keepCanvas = mode.usesCanvas && displayManager.isActive && spatialRenderer != nil
+        if !keepCanvas {
+            spatialRenderer?.stop()
+            spatialRenderer = nil
+            if displayManager.isActive { displayManager.disable() }
+        }
+
+        // Start from the user's own arrangement
+        if glassesBlank != nil {
+            stopGlassesBlank()
+        } else if wasActive {
+            CGRestorePermanentDisplayConfiguration()
+        }
 
         // 1. In the canvas modes the desktop gets a virtual screen of its own
-        if mode.usesCanvas {
+        let resolution = settings.spatialResolution
+        if mode.usesCanvas, !keepCanvas {
             displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height),
                                                pixelScale: UInt32(resolution.pixelScale))
         }
 
-        // 2. Wait until the displays have settled, then set up the pipeline
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self, self.isStarting else { return }
-            let canvasID = self.displayManager.currentDisplayID
-            if mode.usesCanvas, canvasID == nil {
-                self.failSpatialMode(L("The virtual screen could not be created."))
-                return
+        // 2. Wait until the displays have settled, then set up what is missing
+        let start = CACurrentMediaTime()
+        func ready() -> Bool {
+            let canvasID = displayManager.currentDisplayID
+            if mode.usesCanvas, canvasID.map({ CGDisplayIsOnline($0) == 0 }) ?? true { return false }
+            return DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID) != nil
+        }
+        func poll() {
+            guard currentTransition == transition else { return }
+            let waited = CACurrentMediaTime() - start
+            if waited >= Self.settleTime, ready() {
+                complete(mode, transition: transition, startedAt: start)
+            } else if waited > 6 {
+                failSpatialMode(mode.usesCanvas && displayManager.currentDisplayID == nil
+                    ? L("The virtual screen could not be created.")
+                    : L("The glasses show no picture. Unplug them, plug them in again and try once more."))
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
             }
+        }
+        poll()
+    }
 
-            // The glasses are an extended display of their own; the picture is drawn into them
-            if let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID) {
-                DisplayMirrorHelper.unmirror(displayID: xrealID)
-            }
-            guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID),
-                  let sourceID = canvasID ?? DisplayMirrorHelper.mirrorSource(glassesID: xrealID) else {
-                self.failSpatialMode(L("The glasses show no picture. Unplug them, plug them in again and try once more."))
-                return
-            }
-            self.applySpatialLayout(mode: mode, sourceID: sourceID, glassesID: xrealID)
+    /// Time for macOS to apply a restored display arrangement.
+    private static let settleTime = 0.3
 
-            // 3. Start IMU
+    private func complete(_ mode: ViewMode, transition: UUID, startedAt start: CFTimeInterval) {
+        let canvasID = mode.usesCanvas ? displayManager.currentDisplayID : nil
+
+        // The glasses are an extended display of their own; the picture is drawn into them
+        if let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID) {
+            DisplayMirrorHelper.unmirror(displayID: xrealID)
+        }
+        guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID),
+              let sourceID = canvasID ?? DisplayMirrorHelper.mirrorSource(glassesID: xrealID) else {
+            failSpatialMode(L("The glasses show no picture. Unplug them, plug them in again and try once more."))
+            return
+        }
+        applySpatialLayout(mode: mode, sourceID: sourceID, glassesID: xrealID)
+
+        // 3. Head tracking keeps running across mode changes
+        var newTracker: SpatialTracker?
+        if spatialTracker == nil {
             let imu = XRealIMUService()
             guard imu.start() else {
-                self.failSpatialMode(L("The head tracking sensor could not be opened. Unplug the glasses, plug them in again and try once more."))
+                failSpatialMode(L("The head tracking sensor could not be opened. Unplug the glasses, plug them in again and try once more."))
                 return
             }
-            self.imuService = imu
+            imuService = imu
+            newTracker = SpatialTracker(imuService: imu)
+            spatialTracker = newTracker
+            applyTrackingOptions()
+        }
 
-            // 4. Start spatial tracker
-            let tracker = SpatialTracker(imuService: imu)
-            self.spatialTracker = tracker
-            self.applyTrackingOptions()
-
-            // 5. Start renderer
+        // 4. Renderer
+        if spatialRenderer == nil, let tracker = spatialTracker {
+            let resolution = settings.spatialResolution
             let size = mode.usesCanvas
                 ? (resolution.width * resolution.pixelScale, resolution.height * resolution.pixelScale)
                 : Self.captureSize(of: sourceID)
@@ -408,33 +467,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             // Only go dark once the desktop is really visible in the glasses
             renderer.onFirstFrame = { [weak self] in
-                guard let self, self.isSpatialActive, mode == .glassesOnly else { return }
-                let blackout = PanelBlackout(canvasID: sourceID, glassesID: xrealID)
-                blackout.start()
-                self.panelBlackout = blackout
-                #if DEBUG
-                // Test hook for the watchdog: hang the main thread after N seconds
-                let hang = UserDefaults.standard.double(forKey: "spatialDebugHangAfter")
-                if hang > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + hang) { Thread.sleep(forTimeInterval: 60) } }
-                #endif
+                guard let self, self.currentTransition == transition else { return }
+                self.logTiming("first frame", since: start)
+                if mode == .glassesOnly { self.blackOutPanels(canvasID: sourceID, glassesID: xrealID) }
             }
             renderer.start()
-            self.spatialRenderer = renderer
+            spatialRenderer = renderer
+        } else if mode == .glassesOnly {
+            blackOutPanels(canvasID: sourceID, glassesID: xrealID)
+        }
 
-            self.isStarting = false
-            self.isSpatialActive = true
-            self.registerHotKeys()
-            self.watchDisplays(mode: mode, sourceID: sourceID, glassesID: xrealID)
-            self.settings.displayWasEnabled = true
-            self.settings.spatialMode = true
+        isStarting = false
+        isSpatialActive = true
+        registerHotKeys()
+        watchDisplays(mode: mode, sourceID: sourceID, glassesID: xrealID)
+        settings.displayWasEnabled = true
+        settings.spatialMode = true
+        updateIcon()
+        logTiming("arranged", since: start)
 
-            self.updateIcon()
-
-            // Auto-recenter after a short delay
+        // Center the picture where the user looks, but only when tracking starts
+        if let newTracker {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                tracker.recenter()
+                newTracker.recenter()
             }
         }
+    }
+
+    private func blackOutPanels(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+        guard isSpatialActive, panelBlackout == nil else { return }
+        let blackout = PanelBlackout(canvasID: canvasID, glassesID: glassesID)
+        blackout.start()
+        panelBlackout = blackout
+        #if DEBUG
+        // Test hook for the watchdog: hang the main thread after N seconds
+        let hang = UserDefaults.standard.double(forKey: "spatialDebugHangAfter")
+        if hang > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + hang) { Thread.sleep(forTimeInterval: 60) } }
+        #endif
+    }
+
+    private func logTiming(_ step: String, since start: CFTimeInterval) {
+        guard UserDefaults.standard.bool(forKey: "spatialDebugLog") else { return }
+        NSLog("[Mode] %@ %@ after %.2f s", settings.glassesMode.rawValue, step, CACurrentMediaTime() - start)
     }
 
     /// Pixels captured from a real display: its full resolution, at most 4K wide.
@@ -449,7 +523,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func offerCalibration(serial: String) {
         let alert = NSAlert()
         alert.messageText = L("Calibrate these glasses?")
-        alert.informativeText = L("This takes about 10 seconds and keeps the picture from drifting sideways. It is only needed once per pair of glasses.")
+        alert.informativeText = L("This takes about 15 seconds and keeps the picture from drifting sideways. It is only needed once per pair of glasses.")
         alert.addButton(withTitle: L("Calibrate"))
         alert.addButton(withTitle: L("Skip"))
         NSApp.activate(ignoringOtherApps: true)
@@ -480,7 +554,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         progress.maxValue = 3
         let alert = NSAlert()
         alert.messageText = L("Lay the glasses on a table")
-        alert.informativeText = L("Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 10 seconds.")
+        alert.informativeText = L("Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 15 seconds.")
         alert.accessoryView = progress
         alert.addButton(withTitle: L("Cancel"))
 
@@ -603,7 +677,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The lock screen is not shown in the glasses, so the laptop panel has to be visible.
     private func leaveSpatialModeWhenLocked() {
         let leave: (Notification) -> Void = { [weak self] _ in
-            if self?.isSpatialActive == true { self?.disableSpatialMode() }
+            if self?.isSpatialActive == true || self?.isStarting == true { self?.disableSpatialMode() }
         }
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: leave)
@@ -625,6 +699,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         unregisterHotKeys()
         blankHeld = true
+        currentTransition = nil
 
         spatialRenderer?.stop()
         spatialRenderer = nil
@@ -679,10 +754,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        settings.glassesMode = mode
         if isSpatialActive {
-            restartSpatialMode()
+            show(mode)
         } else {
+            settings.glassesMode = mode
             toggleSpatialDisplay()
         }
     }

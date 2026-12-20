@@ -926,12 +926,17 @@ device_imu_error_type device_imu_calibrate(device_imu_type *device, uint32_t ite
 
 #define STILL_WINDOW 1000         // samples, one second
 #define STILL_WINDOWS_REQUIRED 5  // consecutive still windows before learning
-#define STILL_MAX_DEVIATION 0.12  // deg/s, sensor noise is 0.06, a resting head above 0.4
+#define STILL_WINDOWS_FIRST 10    // before the first estimate, which is taken as it is
+#define STILL_MAX_DEVIATION 0.10  // deg/s, sensor noise is 0.06 to 0.08, a resting head above 0.3
 #define STILL_MAX_CHANGE 0.03f    // deg/s between consecutive windows
 #define STILL_MAX_BIAS 0.75f      // deg/s
+#define LEARN_WEIGHT 0.05f        // per still window: half of an error is gone after 14 s
+#define LEARN_MAX_STEP 0.003f     // deg/s per still window
 
 // Learns the remaining gyroscope bias, but only while the glasses lie still on a surface.
 // Adapting it while they are worn mistakes slow head movements for bias and causes drift.
+// A worn head can still look like a resting sensor for a few seconds, so once there is an
+// estimate it only moves slowly: ten seconds of false rest shift it by 0.03 deg/s at most.
 static void update_gyro_correction(device_imu_type *device, const FusionVector *gyroscope)
 {
 	for (int i = 0; i < 3; i++)
@@ -961,12 +966,14 @@ static void update_gyro_correction(device_imu_type *device, const FusionVector *
 	device->still_samples = 0;
 	device->still_windows = still ? device->still_windows + 1 : 0;
 
-	if (device->still_windows >= STILL_WINDOWS_REQUIRED)
+	const bool first = device->gyro_correction_updates == 0;
+	if (device->still_windows >= (first ? STILL_WINDOWS_FIRST : STILL_WINDOWS_REQUIRED))
 	{
-		const float weight = device->gyro_correction_updates ? 0.2f : 1.0f;
 		for (int i = 0; i < 3; i++)
 		{
-			device->gyro_correction[i] += (mean[i] - device->gyro_correction[i]) * weight;
+			const float step = (mean[i] - device->gyro_correction[i]) * LEARN_WEIGHT;
+			device->gyro_correction[i] = first ? mean[i]
+				: device->gyro_correction[i] + fmaxf(-LEARN_MAX_STEP, fminf(LEARN_MAX_STEP, step));
 		}
 		device->gyro_correction_updates++;
 	}
