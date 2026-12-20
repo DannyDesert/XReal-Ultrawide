@@ -13,6 +13,9 @@ struct SpatialState {
     /// frame. The glasses show the rows one after the other, so each row is drawn for the
     /// head pose at its own moment.
     var scanRotation = SIMD3<Float>.zero
+    /// Arrangement of several screens: how far they face the user (0–1) and their gap.
+    var monitorCurvature: Float = 1
+    var monitorGap: Float = 0.03
 }
 
 /// Sensitivity presets for head tracking.
@@ -73,6 +76,9 @@ final class SpatialTracker {
         /// Bring the display back in front of the user when it stays far off to the side,
         /// e.g. when a train turns.
         var travelMode = false
+        /// Arrangement of several screens: how far they face the user (0–1) and their gap.
+        var monitorCurvature: Double = 1
+        var monitorGap: Double = 0.03
     }
 
     var options: Options {
@@ -115,7 +121,9 @@ final class SpatialTracker {
             orientation: scaled(predicted, by: gain),
             displaySize: options.displaySize,
             fieldOfView: options.fieldOfView,
-            scanRotation: pose.rate * (.pi / 180) * gain * Float(options.scanOutTime / 2)
+            scanRotation: pose.rate * (.pi / 180) * gain * Float(options.scanOutTime / 2),
+            monitorCurvature: Float(options.monitorCurvature),
+            monitorGap: Float(options.monitorGap)
         )
     }
 

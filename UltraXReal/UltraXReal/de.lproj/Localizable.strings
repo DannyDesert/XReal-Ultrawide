@@ -74,7 +74,6 @@
 "The graphics system could not be started." = "Das Grafiksystem konnte nicht gestartet werden.";
 "The screen recording could not be started: %@" = "Die Bildschirmaufnahme konnte nicht gestartet werden: %@";
 "The screen recording was stopped: %@" = "Die Bildschirmaufnahme wurde beendet: %@";
-"Failed to create spatial display mode." = "Der Bildschirmmodus konnte nicht angelegt werden.";
 "Failed to create spatial virtual display." = "Der virtuelle Bildschirm konnte nicht angelegt werden.";
 "Failed to create display mode." = "Der Bildschirmmodus konnte nicht angelegt werden.";
 "Failed to create virtual display. Ensure macOS 13.0+ is installed." = "Der virtuelle Bildschirm konnte nicht angelegt werden. Nötig ist macOS 13 oder neuer.";
@@ -112,3 +111,16 @@
 "Scan-out compensation: %.1f ms" = "Ausgleich Bildaufbau: %.1f ms";
 "Turn your head quickly from side to side. Vertical edges lean while turning: change the value until they stay upright." = "Dreh den Kopf zügig hin und her. Kippen senkrechte Kanten dabei schräg: Wert ändern, bis sie gerade bleiben.";
 "Field of view: %.1f° (as the glasses report)" = "Sichtfeld: %.1f° (laut Brille)";
+"Screens" = "Bildschirme";
+"One Screen" = "Ein Bildschirm";
+"Two Screens" = "Zwei Bildschirme";
+"Three Screens" = "Drei Bildschirme";
+"One screen in front of you" = "Ein Bildschirm vor dir";
+"Side by side, turn your head to switch" = "Nebeneinander, Kopf drehen zum Wechseln";
+"Left, middle and right of you" = "Links, mittig und rechts von dir";
+"Curved Around You" = "Um dich herum gebogen";
+"Every screen faces you when you turn to it" = "Jeder Bildschirm schaut dich an, wenn du dich ihm zuwendest";
+"Same Picture on Both always shows one screen" = "„Gleiches Bild“ zeigt immer einen Bildschirm";
+"Only with two or three screens. 0 % puts them in a flat row, 100 % turns each one towards you." = "Nur bei zwei oder drei Bildschirmen. 0 % stellt sie in eine flache Reihe, 100 % dreht jeden zu dir.";
+"Screens turned towards you: %d %%" = "Bildschirme zu dir gedreht: %d %%";
+"Gap between screens: %d %%" = "Abstand zwischen den Bildschirmen: %d %%";

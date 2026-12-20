@@ -36,11 +36,11 @@ enum DisplayMirrorHelper {
         }
 
         // Second pass: fall back to first external 1920×1080 display
-        // that isn't our virtual display or the built-in
+        // that isn't one of our virtual displays or the built-in
         for i in 0..<Int(displayCount) {
             let id = displayIDs[i]
             if id == excludingDisplayID { continue }
-            if CGDisplayIsBuiltin(id) != 0 { continue }
+            if CGDisplayIsBuiltin(id) != 0 || CGDisplayVendorNumber(id) == 0x1234 { continue }
 
             let width = CGDisplayPixelsWide(id)
             let height = CGDisplayPixelsHigh(id)
@@ -72,25 +72,63 @@ enum DisplayMirrorHelper {
         return completeErr == .success
     }
 
-    /// Place the spatial canvas right next to the main display and move the glasses out of
-    /// the way (touching only the canvas corner). The glasses are covered by the output
-    /// window, so the mouse must not have to cross them. Reverts when the app quits.
+    /// Place the virtual screens in a row right of the main display and move the glasses
+    /// out of the way (touching only the corner of the last screen). The glasses are covered
+    /// by the output window, so the mouse must not have to cross them. Reverts when the app
+    /// quits.
     @discardableResult
-    static func arrangeForSpatial(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+    static func arrangeForSpatial(canvasIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) -> Bool {
+        let mainID = CGMainDisplayID()
+        guard !canvasIDs.contains(mainID), mainID != glassesID else { return false }
+        let main = CGDisplayBounds(mainID)
+        return arrange(row: canvasIDs, from: CGPoint(x: main.maxX, y: main.minY), glassesID: glassesID)
+    }
+
+    /// Whether the virtual screens form a row right of the main display.
+    static func isArrangedForSpatial(canvasIDs: [CGDirectDisplayID]) -> Bool {
+        let main = CGDisplayBounds(CGMainDisplayID())
+        return isRow(canvasIDs, from: CGPoint(x: main.maxX, y: main.minY))
+    }
+
+    /// Screens side by side from the given top left corner, glasses at the bottom right corner.
+    private static func arrange(row: [CGDirectDisplayID], from start: CGPoint, glassesID: CGDirectDisplayID,
+                                mirroring mirrored: [CGDirectDisplayID] = [], of main: CGDirectDisplayID? = nil) -> Bool {
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-
-        let main = CGDisplayBounds(CGMainDisplayID())
-        let canvas = CGDisplayBounds(canvasID)
-        let x = Int32(main.maxX), y = Int32(main.minY)
-        guard CGMainDisplayID() != canvasID, CGMainDisplayID() != glassesID,
-              CGConfigureDisplayOrigin(config, canvasID, x, y) == .success,
-              CGConfigureDisplayOrigin(config, glassesID, x + Int32(canvas.width), y + Int32(canvas.height)) == .success
-        else {
+        var x = start.x, bottom = start.y
+        var ok = true
+        for id in row {
+            let bounds = CGDisplayBounds(id)
+            ok = ok && CGConfigureDisplayOrigin(config, id, Int32(x), Int32(start.y)) == .success
+            x += bounds.width
+            bottom = max(bottom, start.y + bounds.height)
+        }
+        if let main {
+            for other in mirrored {
+                ok = ok && CGConfigureDisplayMirrorOfDisplay(config, other, main) == .success
+            }
+        }
+        ok = ok && CGConfigureDisplayOrigin(config, glassesID, Int32(x), Int32(bottom)) == .success
+        guard ok else {
             CGCancelDisplayConfiguration(config)
             return false
         }
         return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
+    }
+
+    private static func isRow(_ ids: [CGDirectDisplayID], from start: CGPoint) -> Bool {
+        var x = start.x
+        for id in ids {
+            let bounds = CGDisplayBounds(id)
+            guard bounds.minX == x, bounds.minY == start.y else { return false }
+            x = bounds.maxX
+        }
+        return true
+    }
+
+    /// The screen with the menu bar when several virtual screens are shown: the middle one.
+    static func mainCanvas(of canvasIDs: [CGDirectDisplayID]) -> CGDirectDisplayID? {
+        canvasIDs.isEmpty ? nil : canvasIDs[(canvasIDs.count - 1) / 2]
     }
 
     static func builtinDisplay() -> CGDirectDisplayID? {
@@ -108,29 +146,23 @@ enum DisplayMirrorHelper {
         return ids.prefix(Int(count)).filter { !excluded.contains($0) }
     }
 
-    /// Make the canvas the main display and let the laptop panel and every other monitor
-    /// mirror it, so that the whole desktop is shown in the glasses. macOS reverts this when
-    /// the app exits or crashes.
+    /// Make the middle virtual screen the main display, put the others beside it and let the
+    /// laptop panel and every other monitor mirror it, so that the whole desktop is shown in
+    /// the glasses. macOS reverts this when the app exits or crashes.
     @discardableResult
-    static func arrangeAsMain(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-        let canvas = CGDisplayBounds(canvasID)
-        var ok = CGConfigureDisplayOrigin(config, canvasID, 0, 0) == .success
-        for other in otherDisplays(excluding: [canvasID, glassesID]) {
-            ok = ok && CGConfigureDisplayMirrorOfDisplay(config, other, canvasID) == .success
-        }
-        ok = ok && CGConfigureDisplayOrigin(config, glassesID, Int32(canvas.width), Int32(canvas.height)) == .success
-        guard ok else {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-        return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
+    static func arrangeAsMain(canvasIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) -> Bool {
+        guard let main = mainCanvas(of: canvasIDs) else { return false }
+        let mainIndex = (canvasIDs.count - 1) / 2
+        let left = canvasIDs.prefix(mainIndex).reduce(0) { $0 + CGDisplayBounds($1).width }
+        return arrange(row: canvasIDs, from: CGPoint(x: -left, y: 0), glassesID: glassesID,
+                       mirroring: otherDisplays(excluding: canvasIDs + [glassesID]), of: main)
     }
 
-    static func isArrangedAsMain(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
-        CGMainDisplayID() == canvasID
-            && otherDisplays(excluding: [canvasID, glassesID]).allSatisfy { CGDisplayMirrorsDisplay($0) == canvasID }
+    static func isArrangedAsMain(canvasIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) -> Bool {
+        guard let main = mainCanvas(of: canvasIDs), CGMainDisplayID() == main,
+              let first = canvasIDs.first else { return false }
+        return isRow(canvasIDs, from: CGDisplayBounds(first).origin)
+            && otherDisplays(excluding: canvasIDs + [glassesID]).allSatisfy { CGDisplayMirrorsDisplay($0) == main }
     }
 
     /// The display whose picture the glasses show in the mirror mode.
@@ -171,13 +203,6 @@ enum DisplayMirrorHelper {
         return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
     }
 
-    /// Whether the canvas touches the main display, i.e. the glasses are not in between.
-    static func isArrangedForSpatial(canvasID: CGDirectDisplayID) -> Bool {
-        let main = CGDisplayBounds(CGMainDisplayID())
-        let canvas = CGDisplayBounds(canvasID)
-        return canvas.minX == main.maxX && canvas.minY == main.minY
-    }
-
     /// Remove mirroring from a display.
     @discardableResult
     static func unmirror(displayID: CGDirectDisplayID) -> Bool {
@@ -205,7 +230,7 @@ private let kCGNullDirectDisplay: CGDirectDisplayID = 0
 /// Uses the gamma table because macOS restores it when the process ends for any reason.
 /// A watchdog ends the process if the main thread hangs, so the panel always comes back.
 final class PanelBlackout {
-    private let canvasID: CGDirectDisplayID
+    private let canvasIDs: [CGDirectDisplayID]
     private let glassesID: CGDirectDisplayID
     private var refreshTimer: Timer?
     private var watchdog: DispatchSourceTimer?
@@ -213,8 +238,8 @@ final class PanelBlackout {
     private var lastHeartbeat = DispatchTime.now()
     private static let hangTimeout = 8.0
 
-    init(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
-        self.canvasID = canvasID
+    init(canvasIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) {
+        self.canvasIDs = canvasIDs
         self.glassesID = glassesID
     }
 
@@ -242,8 +267,8 @@ final class PanelBlackout {
 
     /// Only ever black while the panels show nothing but a copy of the canvas.
     private func refresh() {
-        if DisplayMirrorHelper.isArrangedAsMain(canvasID: canvasID, glassesID: glassesID) {
-            for panel in DisplayMirrorHelper.otherDisplays(excluding: [canvasID, glassesID]) {
+        if DisplayMirrorHelper.isArrangedAsMain(canvasIDs: canvasIDs, glassesID: glassesID) {
+            for panel in DisplayMirrorHelper.otherDisplays(excluding: canvasIDs + [glassesID]) {
                 CGSetDisplayTransferByFormula(panel, 0, 0, 1, 0, 0, 1, 0, 0, 1)
             }
         } else {

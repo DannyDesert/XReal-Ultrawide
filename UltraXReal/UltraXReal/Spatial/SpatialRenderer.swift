@@ -15,6 +15,62 @@ struct SpatialUniforms {
     var viewSpan: SIMD2<Float>          // change of it to the bottom right pixel
     var scanRotation: SIMD3<Float>      // head rotation from the middle to the bottom row
     var offsetScale: Float              // scale of the lens offsets (texture 1)
+    var planeCenter: SIMD3<Float>       // middle of the screen, distance 1 = in front
+    var planeRight: SIMD3<Float>        // unit vector along the screen to the right
+    var planeNormal: SIMD3<Float>       // unit vector away from the user
+}
+
+/// Where the screens stand in space, seen from above (x forward, y right; z down is the
+/// same for all). Several screens form a row that is symmetric around the view direction.
+enum ScreenLayout {
+    struct Plane {
+        var center: SIMD3<Float>
+        var right: SIMD3<Float>
+        var normal: SIMD3<Float>
+    }
+
+    /// - Parameters:
+    ///   - halfWidth: half the screen width at distance 1
+    ///   - curvature: 0 = flat row, 1 = every screen is tangent to the circle around the user
+    ///   - gap: space between the screens as a share of the screen width
+    static func planes(count: Int, halfWidth: Float, curvature: Float, gap: Float) -> [Plane] {
+        guard count > 1 else {
+            return [Plane(center: SIMD3(1, 0, 0), right: SIMD3(0, 1, 0), normal: SIMD3(1, 0, 0))]
+        }
+        let spacing = 2 * halfWidth * max(gap, 0)
+        // Angle between neighbours at which they face the user and still touch at the edges
+        let step = min(max(curvature, 0), 1) * 2 * atan(halfWidth + spacing / 2)
+        let middle = Float(count - 1) / 2
+
+        // Build the row from the left edge of the first screen, then move it into place
+        var planes: [Plane] = []
+        var edge = SIMD3<Float>.zero
+        for index in 0..<count {
+            let turn = (Float(index) - middle) * step
+            let right = SIMD3<Float>(-sin(turn), cos(turn), 0)
+            let normal = SIMD3<Float>(cos(turn), sin(turn), 0)
+            planes.append(Plane(center: edge + right * halfWidth, right: right, normal: normal))
+            if index < count - 1 {
+                let next = (Float(index + 1) - middle) * step
+                let between = simd_normalize(right + SIMD3(-sin(next), cos(next), 0))
+                edge += right * (2 * halfWidth) + between * spacing
+            }
+        }
+        // The middle of the row lies straight ahead, at the distance where the screens next
+        // to the view direction are as far away as a single screen
+        let center: SIMD3<Float>
+        let distance: Float
+        if count % 2 == 1 {
+            center = planes[count / 2].center
+            distance = 1
+        } else {
+            let left = planes[count / 2 - 1], right = planes[count / 2]
+            center = (left.center + left.right * halfWidth + right.center - right.right * halfWidth) / 2
+            distance = 1 / cos(step / 2)
+        }
+        let shift = SIMD3<Float>(distance, 0, 0) - center
+        return planes.map { Plane(center: $0.center + shift, right: $0.right, normal: $0.normal) }
+    }
 }
 
 /// Captures the canvas or the laptop display via ScreenCaptureKit, applies head-tracking
@@ -33,7 +89,9 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
     private var screenObserver: NSObjectProtocol?
 
-    private let sourceDisplayID: CGDirectDisplayID
+    /// Displays shown side by side, from left to right.
+    private let sourceDisplayIDs: [CGDirectDisplayID]
+    private var lastCursorDisplay: CGDirectDisplayID?
     private let spatialTracker: SpatialTracker
 
     // Metal
@@ -45,7 +103,6 @@ final class SpatialRenderer: NSObject, ObservableObject {
     // Display output
     private var outputWindow: NSWindow?
     private var outputDisplayID: CGDirectDisplayID?
-    private var cursorWasOnCanvas = false
     private var vsyncLink: VsyncLink?
     private var cursorTimer: Timer?
 
@@ -58,12 +115,12 @@ final class SpatialRenderer: NSObject, ObservableObject {
     private var lastTimingLog = CACurrentMediaTime()
     private let debugLog = UserDefaults.standard.bool(forKey: "spatialDebugLog")
 
-    // Screen capture
-    private var stream: SCStream?
+    // Screen capture, one stream per display
+    private var streams: [SCStream?] = []
     private var captureQueue = DispatchQueue(label: "com.ultraxreal.capture", qos: .userInteractive)
 
-    // Frame management
-    private var currentPixelBuffer: CVPixelBuffer?
+    // Latest frame of every display (guarded by frameLock)
+    private var pixelBuffers: [CVPixelBuffer?] = []
     private let frameLock = NSLock()
 
     // FPS counter
@@ -78,11 +135,13 @@ final class SpatialRenderer: NSObject, ObservableObject {
     private var optics = GlassesOptics.standard
     private var offsetTexture: MTLTexture?
 
-    init(sourceDisplayID: CGDirectDisplayID,
+    init(sourceDisplayIDs: [CGDirectDisplayID],
          spatialTracker: SpatialTracker,
          canvasWidth: Int = 3840,
          canvasHeight: Int = 2160) {
-        self.sourceDisplayID = sourceDisplayID
+        self.sourceDisplayIDs = sourceDisplayIDs
+        self.pixelBuffers = Array(repeating: nil, count: sourceDisplayIDs.count)
+        self.streams = Array(repeating: nil, count: sourceDisplayIDs.count)
         self.spatialTracker = spatialTracker
         self.canvasWidth = canvasWidth
         self.canvasHeight = canvasHeight
@@ -140,8 +199,11 @@ final class SpatialRenderer: NSObject, ObservableObject {
             screenObserver = nil
         }
 
-        stream?.stopCapture { _ in }
-        stream = nil
+        frameLock.lock()
+        let running = streams
+        streams = Array(repeating: nil, count: sourceDisplayIDs.count)
+        frameLock.unlock()
+        for stream in running { stream?.stopCapture { _ in } }
 
         cursorTimer?.invalidate()
         cursorTimer = nil
@@ -151,7 +213,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
         outputWindow = nil
 
         frameLock.lock()
-        currentPixelBuffer = nil
+        pixelBuffers = Array(repeating: nil, count: sourceDisplayIDs.count)
         frameLock.unlock()
     }
 
@@ -184,6 +246,14 @@ final class SpatialRenderer: NSObject, ObservableObject {
         // sRGB formats make the shader filter in linear light, which keeps the brightness of
         // thin lines constant while they move
         descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+        // Several screens are drawn one after the other and add up
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].alphaBlendOperation = .max
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
 
         do {
             pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
@@ -287,7 +357,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
     private func findXRealScreen() -> NSScreen? {
         // Match NSScreen to XReal Air display by CGDirectDisplayID
-        if let xrealDisplayID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: sourceDisplayID) {
+        if let xrealDisplayID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: sourceDisplayIDs.first) {
             for screen in NSScreen.screens {
                 if let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
                    screenNumber == xrealDisplayID {
@@ -299,7 +369,8 @@ final class SpatialRenderer: NSObject, ObservableObject {
         // Fallback: first external non-builtin screen that isn't our virtual display
         for screen in NSScreen.screens {
             if let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
-                if CGDisplayIsBuiltin(screenNumber) == 0 && screenNumber != sourceDisplayID && screenNumber != CGMainDisplayID() {
+                if CGDisplayIsBuiltin(screenNumber) == 0 && !sourceDisplayIDs.contains(screenNumber)
+                    && screenNumber != CGMainDisplayID() {
                     return screen
                 }
             }
@@ -311,16 +382,21 @@ final class SpatialRenderer: NSObject, ObservableObject {
     // MARK: - Screen Capture
 
     private func startCapture() async throws {
-        // The canvas can be missing for a moment while displays are being rearranged
-        var found: SCDisplay?
+        // The screens can be missing for a moment while displays are being rearranged
+        var found: [SCDisplay] = []
         for attempt in 0..<10 {
             if attempt > 0 { try await Task.sleep(nanoseconds: 300_000_000) }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            found = content.displays.first { $0.displayID == sourceDisplayID }
-            if found != nil { break }
+            found = sourceDisplayIDs.compactMap { id in content.displays.first { $0.displayID == id } }
+            if found.count == sourceDisplayIDs.count { break }
         }
-        guard let display = found else { throw SpatialRendererError.displayNotFound }
+        guard found.count == sourceDisplayIDs.count else { throw SpatialRendererError.displayNotFound }
+        for (index, display) in found.enumerated() {
+            try await startCapture(of: display, index: index)
+        }
+    }
 
+    private func startCapture(of display: SCDisplay, index: Int) async throws {
         let filter = SCContentFilter(display: display, excludingWindows: [])
 
         let config = SCStreamConfiguration()
@@ -331,9 +407,10 @@ final class SpatialRenderer: NSObject, ObservableObject {
         config.queueDepth = 5
         config.showsCursor = true
 
-        stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream?.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-        try await stream?.startCapture()
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        frameLock.withLock { streams[index] = stream }
+        try await stream.startCapture()
     }
 
     // MARK: - FPS Counter
@@ -355,7 +432,9 @@ extension SpatialRenderer: SCStreamOutput {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         frameLock.lock()
-        currentPixelBuffer = pixelBuffer
+        if let index = streams.firstIndex(where: { $0 === stream }) {
+            pixelBuffers[index] = pixelBuffer
+        }
         frameLock.unlock()
     }
 }
@@ -376,18 +455,18 @@ extension SpatialRenderer: SCStreamDelegate {
 
 extension SpatialRenderer {
     /// The output window covers the glasses' own desktop, so a cursor there could not click
-    /// anything. Carry it across to the display on the other side. It must never be sent
-    /// back where it came from: if the glasses sit between two displays, that traps it.
+    /// anything. The glasses only touch a corner of the desktop, so the cursor goes back to
+    /// the display it came from.
     private func keepCursorOffGlasses() {
         guard let glasses = outputDisplayID,
               let cursor = CGEvent(source: nil)?.location else { return }
-        let canvas = CGDisplayBounds(sourceDisplayID)
         guard CGDisplayBounds(glasses).contains(cursor) else {
-            cursorWasOnCanvas = canvas.contains(cursor)
+            lastCursorDisplay = DisplayMirrorHelper.otherDisplays(excluding: [glasses])
+                .first { CGDisplayBounds($0).contains(cursor) && CGDisplayMirrorsDisplay($0) == 0 }
             return
         }
-        let mainID = CGMainDisplayID()
-        let target = cursorWasOnCanvas && mainID != glasses ? CGDisplayBounds(mainID) : canvas
+        let fallback = sourceDisplayIDs.first ?? CGMainDisplayID()
+        let target = CGDisplayBounds(lastCursorDisplay.flatMap { CGDisplayIsOnline($0) != 0 ? $0 : nil } ?? fallback)
         guard target.width > 1 else { return }
         CGWarpMouseCursorPosition(CGPoint(
             x: min(max(cursor.x, target.minX + 1), target.maxX - 2),
@@ -398,26 +477,23 @@ extension SpatialRenderer {
 
     /// Draw one frame. Runs on the render thread.
     private func render(to drawable: CAMetalDrawable, presentedAt announced: CFTimeInterval) {
-        // Get latest captured frame
+        // Latest captured frames; zero-copy textures via CVMetalTextureCache
         frameLock.lock()
-        let pixelBuffer = currentPixelBuffer
+        let frames = pixelBuffers
         frameLock.unlock()
 
-        guard let pixelBuffer else { return }
-
-        // Zero-copy: create MTLTexture from pixel buffer via CVMetalTextureCache
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-
-        var cvTexture: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            nil, textureCache, pixelBuffer, nil,
-            .bgra8Unorm_srgb, width, height, 0, &cvTexture
-        )
-
-        guard status == kCVReturnSuccess,
-              let cvTex = cvTexture,
-              let texture = CVMetalTextureGetTexture(cvTex) else { return }
+        var textures: [(index: Int, texture: MTLTexture, keep: CVMetalTexture, buffer: CVPixelBuffer)] = []
+        for (index, frame) in frames.enumerated() {
+            guard let pixelBuffer = frame else { continue }
+            var cvTexture: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                nil, textureCache, pixelBuffer, nil, .bgra8Unorm_srgb,
+                CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer), 0, &cvTexture)
+            if status == kCVReturnSuccess, let cvTex = cvTexture, let texture = CVMetalTextureGetTexture(cvTex) {
+                textures.append((index, texture, cvTex, pixelBuffer))
+            }
+        }
+        guard !textures.isEmpty else { return }
 
         timingLock.lock()
         let delay = presentationDelay
@@ -441,8 +517,13 @@ extension SpatialRenderer {
             viewOrigin: optics.origin * scale,
             viewSpan: optics.span * scale,
             scanRotation: state.scanRotation,
-            offsetScale: scale
+            offsetScale: scale,
+            planeCenter: SIMD3(1, 0, 0),
+            planeRight: SIMD3(0, 1, 0),
+            planeNormal: SIMD3(1, 0, 0)
         )
+        let planes = ScreenLayout.planes(count: sourceDisplayIDs.count, halfWidth: halfWidth,
+                                         curvature: state.monitorCurvature, gap: state.monitorGap)
 
         // Render
         let descriptor = MTLRenderPassDescriptor()
@@ -454,11 +535,18 @@ extension SpatialRenderer {
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
 
+        // One pass per screen; the passes add up, since the screens do not overlap
         encoder.setRenderPipelineState(pipelineState)
-        encoder.setFragmentTexture(texture, index: 0)
         encoder.setFragmentTexture(offsetTexture, index: 1)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SpatialUniforms>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        for frame in textures {
+            let plane = planes[frame.index]
+            uniforms.planeCenter = plane.center
+            uniforms.planeRight = plane.right
+            uniforms.planeNormal = plane.normal
+            encoder.setFragmentTexture(frame.texture, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SpatialUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
         encoder.endEncoding()
 
         // Keep the captured frame alive until the GPU is done, otherwise ScreenCaptureKit
@@ -467,7 +555,7 @@ extension SpatialRenderer {
         firstFrameReported = true
         commandBuffer.addCompletedHandler { [weak self] buffer in
             self?.recordGPUTime(buffer.gpuEndTime - buffer.gpuStartTime)
-            withExtendedLifetime((cvTex, pixelBuffer)) {}
+            withExtendedLifetime(textures) {}
             if isFirstFrame {
                 DispatchQueue.main.async { self?.onFirstFrame?() }
             }

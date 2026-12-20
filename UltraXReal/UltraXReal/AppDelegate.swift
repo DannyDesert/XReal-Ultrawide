@@ -200,6 +200,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            to: text, enabled: !isStarting, checked: settings.spatialResolution == resolution, hint: hint)
             item.representedObject = resolution.rawValue
         }
+
+        let screens = addSubmenu(L("Screens"), to: menu)
+        for (count, title, hint) in [(1, L("One Screen"), L("One screen in front of you")),
+                                     (2, L("Two Screens"), L("Side by side, turn your head to switch")),
+                                     (3, L("Three Screens"), L("Left, middle and right of you"))] {
+            add(title, #selector(changeMonitorCount(_:)), to: screens, enabled: !isStarting,
+                checked: settings.monitorCount == count, hint: hint).tag = count
+        }
+        screens.addItem(.separator())
+        add(L("Curved Around You"), #selector(toggleCurvedMonitors), to: screens,
+            enabled: settings.monitorCount > 1, checked: settings.monitorCurvature > 0,
+            hint: L("Every screen faces you when you turn to it"))
+        if settings.glassesMode == .mirror {
+            add(L("Same Picture on Both always shows one screen"), to: screens, enabled: false)
+        }
         menu.addItem(.separator())
 
         // --- Expert mode ---
@@ -426,8 +441,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelBlackout?.stop()
         panelBlackout = nil
 
-        // The renderer only stays if it keeps capturing the same canvas
+        // The renderer only stays if it keeps capturing the same screens
+        let screens = mode.usesCanvas ? settings.monitorCount : 0
         let keepCanvas = mode.usesCanvas && displayManager.isActive && spatialRenderer != nil
+            && displayManager.canvasIDs.count == screens
         if !keepCanvas {
             spatialRenderer?.stop()
             spatialRenderer = nil
@@ -444,16 +461,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 1. In the canvas modes the desktop gets a virtual screen of its own
         let resolution = settings.spatialResolution
         if mode.usesCanvas, !keepCanvas {
-            displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height),
-                                               pixelScale: UInt32(resolution.pixelScale))
+            displayManager.enableSpatialCanvas(count: screens, width: UInt32(resolution.width),
+                                               height: UInt32(resolution.height), pixelScale: UInt32(resolution.pixelScale))
         }
 
         // 2. Wait until the displays have settled, then set up what is missing
         let start = CACurrentMediaTime()
         func ready() -> Bool {
-            let canvasID = displayManager.currentDisplayID
-            if mode.usesCanvas, canvasID.map({ CGDisplayIsOnline($0) == 0 }) ?? true { return false }
-            return DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID) != nil
+            let canvasIDs = displayManager.canvasIDs
+            if mode.usesCanvas, canvasIDs.count != screens || canvasIDs.contains(where: { CGDisplayIsOnline($0) == 0 }) {
+                return false
+            }
+            return DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasIDs.first) != nil
         }
         func poll() {
             guard currentTransition == transition else { return }
@@ -461,7 +480,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if waited >= Self.settleTime, ready() {
                 complete(mode, transition: transition, startedAt: start)
             } else if waited > 6 {
-                failSpatialMode(mode.usesCanvas && displayManager.currentDisplayID == nil
+                failSpatialMode(mode.usesCanvas && displayManager.canvasIDs.count != screens
                     ? L("The virtual screen could not be created.")
                     : L("The glasses show no picture. Unplug them, plug them in again and try once more."))
             } else {
@@ -475,18 +494,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let settleTime = 0.3
 
     private func complete(_ mode: ViewMode, transition: UUID, startedAt start: CFTimeInterval) {
-        let canvasID = mode.usesCanvas ? displayManager.currentDisplayID : nil
+        let canvasIDs = mode.usesCanvas ? displayManager.canvasIDs : []
 
         // The glasses are an extended display of their own; the picture is drawn into them
-        if let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID) {
+        if let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasIDs.first) {
             DisplayMirrorHelper.unmirror(displayID: xrealID)
         }
-        guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID),
-              let sourceID = canvasID ?? DisplayMirrorHelper.mirrorSource(glassesID: xrealID) else {
+        guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasIDs.first) else {
             failSpatialMode(L("The glasses show no picture. Unplug them, plug them in again and try once more."))
             return
         }
-        applySpatialLayout(mode: mode, sourceID: sourceID, glassesID: xrealID)
+        let sourceIDs = mode.usesCanvas ? canvasIDs : DisplayMirrorHelper.mirrorSource(glassesID: xrealID).map { [$0] } ?? []
+        guard !sourceIDs.isEmpty else {
+            failSpatialMode(L("The glasses show no picture. Unplug them, plug them in again and try once more."))
+            return
+        }
+        applySpatialLayout(mode: mode, sourceIDs: sourceIDs, glassesID: xrealID)
 
         // 3. Head tracking keeps running across mode changes
         var newTracker: SpatialTracker?
@@ -508,9 +531,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let resolution = settings.spatialResolution
             let size = mode.usesCanvas
                 ? (resolution.width * resolution.pixelScale, resolution.height * resolution.pixelScale)
-                : Self.captureSize(of: sourceID)
+                : Self.captureSize(of: sourceIDs[0])
             let renderer = SpatialRenderer(
-                sourceDisplayID: sourceID,
+                sourceDisplayIDs: sourceIDs,
                 spatialTracker: tracker,
                 canvasWidth: size.0,
                 canvasHeight: size.1
@@ -522,18 +545,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             renderer.onFirstFrame = { [weak self] in
                 guard let self, self.currentTransition == transition else { return }
                 self.logTiming("first frame", since: start)
-                if mode == .glassesOnly { self.blackOutPanels(canvasID: sourceID, glassesID: xrealID) }
+                if mode == .glassesOnly { self.blackOutPanels(canvasIDs: sourceIDs, glassesID: xrealID) }
             }
             renderer.start()
             spatialRenderer = renderer
         } else if mode == .glassesOnly {
-            blackOutPanels(canvasID: sourceID, glassesID: xrealID)
+            blackOutPanels(canvasIDs: sourceIDs, glassesID: xrealID)
         }
 
         isStarting = false
         isSpatialActive = true
         registerHotKeys()
-        watchDisplays(mode: mode, sourceID: sourceID, glassesID: xrealID)
+        watchDisplays(mode: mode, sourceIDs: sourceIDs, glassesID: xrealID)
         settings.displayWasEnabled = true
         settings.spatialMode = true
         updateIcon()
@@ -547,9 +570,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func blackOutPanels(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+    private func blackOutPanels(canvasIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) {
         guard isSpatialActive, panelBlackout == nil else { return }
-        let blackout = PanelBlackout(canvasID: canvasID, glassesID: glassesID)
+        let blackout = PanelBlackout(canvasIDs: canvasIDs, glassesID: glassesID)
         blackout.start()
         panelBlackout = blackout
         #if DEBUG
@@ -665,7 +688,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if alert.runModal() == .alertFirstButtonReturn { openScreenRecordingSettings() }
     }
 
-    private func applySpatialLayout(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+    private func applySpatialLayout(mode: ViewMode, sourceIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) {
         let arranged: Bool
         switch mode {
         case .glassesOnly, .extended:
@@ -673,10 +696,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height,
                                                      pixelScale: resolution.pixelScale)
             arranged = mode == .glassesOnly
-                ? DisplayMirrorHelper.arrangeAsMain(canvasID: sourceID, glassesID: glassesID)
-                : DisplayMirrorHelper.arrangeForSpatial(canvasID: sourceID, glassesID: glassesID)
+                ? DisplayMirrorHelper.arrangeAsMain(canvasIDs: sourceIDs, glassesID: glassesID)
+                : DisplayMirrorHelper.arrangeForSpatial(canvasIDs: sourceIDs, glassesID: glassesID)
         case .mirror:
-            arranged = DisplayMirrorHelper.arrangeForMirror(sourceID: sourceID, glassesID: glassesID)
+            arranged = DisplayMirrorHelper.arrangeForMirror(sourceID: sourceIDs[0], glassesID: glassesID)
         case .laptopOnly:
             arranged = true
         }
@@ -685,46 +708,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func isArranged(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+    private func isArranged(mode: ViewMode, sourceIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) -> Bool {
+        let width = settings.spatialResolution.width
         switch mode {
         case .glassesOnly:
-            return CGDisplayPixelsWide(sourceID) == settings.spatialResolution.width
-                && DisplayMirrorHelper.isArrangedAsMain(canvasID: sourceID, glassesID: glassesID)
+            return sourceIDs.allSatisfy { CGDisplayPixelsWide($0) == width }
+                && DisplayMirrorHelper.isArrangedAsMain(canvasIDs: sourceIDs, glassesID: glassesID)
         case .extended:
-            return CGDisplayPixelsWide(sourceID) == settings.spatialResolution.width
-                && DisplayMirrorHelper.isArrangedForSpatial(canvasID: sourceID)
+            return sourceIDs.allSatisfy { CGDisplayPixelsWide($0) == width }
+                && DisplayMirrorHelper.isArrangedForSpatial(canvasIDs: sourceIDs)
         case .mirror:
-            return DisplayMirrorHelper.isArrangedForMirror(sourceID: sourceID, glassesID: glassesID)
+            return DisplayMirrorHelper.isArrangedForMirror(sourceID: sourceIDs[0], glassesID: glassesID)
         case .laptopOnly:
             return true
         }
     }
 
     /// Leave when the glasses are unplugged, and restore the layout when macOS resets it.
-    private func watchDisplays(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+    private func watchDisplays(mode: ViewMode, sourceIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) {
         rearrangeAttempts = 0
         displayObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.scheduleDisplayCheck(mode: mode, sourceID: sourceID, glassesID: glassesID)
+            self?.scheduleDisplayCheck(mode: mode, sourceIDs: sourceIDs, glassesID: glassesID)
         }
-        scheduleDisplayCheck(mode: mode, sourceID: sourceID, glassesID: glassesID)
+        scheduleDisplayCheck(mode: mode, sourceIDs: sourceIDs, glassesID: glassesID)
     }
 
-    private func scheduleDisplayCheck(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+    private func scheduleDisplayCheck(mode: ViewMode, sourceIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) {
         displayCheck?.cancel()
         let check = DispatchWorkItem { [weak self] in
             guard let self, self.isSpatialActive else { return }
-            guard CGDisplayIsOnline(glassesID) != 0, CGDisplayIsOnline(sourceID) != 0 else {
+            guard CGDisplayIsOnline(glassesID) != 0, sourceIDs.allSatisfy({ CGDisplayIsOnline($0) != 0 }) else {
                 self.disableSpatialMode()
                 return
             }
-            if self.isArranged(mode: mode, sourceID: sourceID, glassesID: glassesID) {
+            if self.isArranged(mode: mode, sourceIDs: sourceIDs, glassesID: glassesID) {
                 self.rearrangeAttempts = 0
             } else if self.rearrangeAttempts < 3 {
                 self.rearrangeAttempts += 1
-                self.applySpatialLayout(mode: mode, sourceID: sourceID, glassesID: glassesID)
-                self.scheduleDisplayCheck(mode: mode, sourceID: sourceID, glassesID: glassesID)
+                self.applySpatialLayout(mode: mode, sourceIDs: sourceIDs, glassesID: glassesID)
+                self.scheduleDisplayCheck(mode: mode, sourceIDs: sourceIDs, glassesID: glassesID)
             }
         }
         displayCheck = check
@@ -868,6 +892,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         options.fieldOfView = settings.spatialFieldOfView
         options.scanOutTime = settings.spatialScanOutTime / 1000
         options.travelMode = settings.travelMode
+        options.monitorCurvature = settings.monitorCurvature
+        options.monitorGap = settings.monitorGap
         spatialTracker?.options = options
     }
 
@@ -887,6 +913,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleLaunchAtLogin() {
         settings.launchAtLogin.toggle()
+    }
+
+    @objc private func changeMonitorCount(_ sender: NSMenuItem) {
+        guard sender.tag != settings.monitorCount, !isStarting else { return }
+        settings.monitorCount = sender.tag
+        // Rebuild the screens when they are shown right now
+        if isSpatialActive, settings.glassesMode.usesCanvas { show(settings.glassesMode) }
+    }
+
+    @objc private func toggleCurvedMonitors() {
+        settings.monitorCurvature = settings.monitorCurvature > 0 ? 0 : Settings.defaultMonitorCurvature
+        applyTrackingOptions()
     }
 
     @objc private func toggleTravelMode() {
@@ -992,6 +1030,10 @@ final class TrackingTuningPanel: NSObject {
     private let latencySlider = NSSlider(value: 0, minValue: -10, maxValue: 30, target: nil, action: nil)
     private let fovSlider = NSSlider(value: 0, minValue: 40, maxValue: 54, target: nil, action: nil)
     private let scanSlider = NSSlider(value: 0, minValue: -10, maxValue: 20, target: nil, action: nil)
+    private let curveSlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let curveLabel = NSTextField(labelWithString: "")
+    private let gapSlider = NSSlider(value: 0, minValue: 0, maxValue: 20, target: nil, action: nil)
+    private let gapLabel = NSTextField(labelWithString: "")
     private let scanLabel = NSTextField(labelWithString: "")
     private let latencyLabel = NSTextField(labelWithString: "")
     private let fovLabel = NSTextField(labelWithString: "")
@@ -1003,11 +1045,11 @@ final class TrackingTuningPanel: NSObject {
         self.settings = settings
         self.glassesFieldOfView = glassesFieldOfView
         self.onChange = onChange
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 390),
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 520),
                         styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
         super.init()
 
-        for slider in [latencySlider, fovSlider, scanSlider] {
+        for slider in [latencySlider, fovSlider, scanSlider, curveSlider, gapSlider] {
             slider.target = self
             slider.action = #selector(sliderChanged)
             slider.isContinuous = true
@@ -1016,20 +1058,23 @@ final class TrackingTuningPanel: NSObject {
         let latencyHint = NSTextField(wrappingLabelWithString: L("Shake your head slightly. Picture moves with your head: increase. Picture moves against it: decrease."))
         let fovHint = NSTextField(wrappingLabelWithString: L("Turn your head slowly. Picture moves with your head: decrease. Picture moves against it: increase."))
         let scanHint = NSTextField(wrappingLabelWithString: L("Turn your head quickly from side to side. Vertical edges lean while turning: change the value until they stay upright."))
-        for hint in [latencyHint, fovHint, scanHint] {
+        let screensHint = NSTextField(wrappingLabelWithString: L("Only with two or three screens. 0 % puts them in a flat row, 100 % turns each one towards you."))
+        for hint in [latencyHint, fovHint, scanHint, screensHint] {
             hint.textColor = .secondaryLabelColor
             hint.preferredMaxLayoutWidth = 400
         }
         let reset = NSButton(title: L("Reset"), target: self, action: #selector(resetValues))
 
         let stack = NSStackView(views: [latencyLabel, latencySlider, latencyHint, fovLabel, fovSlider, fovHint,
-                                        scanLabel, scanSlider, scanHint, reset])
+                                        scanLabel, scanSlider, scanHint,
+                                        curveLabel, curveSlider, gapLabel, gapSlider, screensHint, reset])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
         stack.setCustomSpacing(20, after: latencyHint)
         stack.setCustomSpacing(20, after: fovHint)
-        stack.setCustomSpacing(16, after: scanHint)
+        stack.setCustomSpacing(20, after: scanHint)
+        stack.setCustomSpacing(16, after: screensHint)
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
         panel.title = L("Fine-Tune Head Tracking")
         panel.contentView = stack
@@ -1051,6 +1096,10 @@ final class TrackingTuningPanel: NSObject {
         let automatic = glassesFieldOfView() ?? GlassesOptics.standard.diagonal
         fovSlider.doubleValue = settings.spatialFieldOfView ?? automatic
         scanSlider.doubleValue = settings.spatialScanOutTime
+        curveSlider.doubleValue = settings.monitorCurvature * 100
+        gapSlider.doubleValue = settings.monitorGap * 100
+        curveLabel.stringValue = String(format: L("Screens turned towards you: %d %%"), Int((settings.monitorCurvature * 100).rounded()))
+        gapLabel.stringValue = String(format: L("Gap between screens: %d %%"), Int((settings.monitorGap * 100).rounded()))
         scanLabel.stringValue = String(format: L("Scan-out compensation: %.1f ms"), settings.spatialScanOutTime)
         latencyLabel.stringValue = String(format: L("Latency compensation: %.1f ms"), settings.spatialDisplayLatency)
         fovLabel.stringValue = settings.spatialFieldOfView.map { String(format: L("Field of view: %.1f°"), $0) }
@@ -1063,6 +1112,8 @@ final class TrackingTuningPanel: NSObject {
             settings.spatialFieldOfView = (fovSlider.doubleValue * 10).rounded() / 10
         }
         settings.spatialScanOutTime = (scanSlider.doubleValue * 2).rounded() / 2
+        settings.monitorCurvature = curveSlider.doubleValue.rounded() / 100
+        settings.monitorGap = gapSlider.doubleValue.rounded() / 100
         refresh()
         onChange()
     }
@@ -1071,6 +1122,8 @@ final class TrackingTuningPanel: NSObject {
         settings.spatialDisplayLatency = Settings.defaultDisplayLatency
         settings.spatialFieldOfView = nil
         settings.spatialScanOutTime = Settings.defaultScanOutTime
+        settings.monitorCurvature = Settings.defaultMonitorCurvature
+        settings.monitorGap = Settings.defaultMonitorGap
         refresh()
         onChange()
     }

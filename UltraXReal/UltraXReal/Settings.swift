@@ -36,6 +36,9 @@ final class Settings: ObservableObject {
         static let oldFieldOfView = "spatialFieldOfView"
         static let scanOutTime = "spatialScanOutTime"
         static let travelMode = "travelMode"
+        static let monitorCount = "monitorCount"
+        static let monitorCurvature = "monitorCurvature"
+        static let monitorGap = "monitorGap"
         static let spatialAsMain = "spatialAsMainDisplay"  // before view modes
         static let glassesMode = "glassesMode"
         static let displaySize = "spatialDisplaySize"
@@ -97,6 +100,23 @@ final class Settings: ObservableObject {
         didSet { defaults.set(travelMode, forKey: Keys.travelMode) }
     }
 
+    /// Number of virtual screens side by side in the glasses (1–3).
+    @Published var monitorCount: Int {
+        didSet { defaults.set(monitorCount, forKey: Keys.monitorCount) }
+    }
+
+    /// How far the screens are turned towards the user: 0 = flat row, 1 = each faces the user.
+    @Published var monitorCurvature: Double {
+        didSet { defaults.set(monitorCurvature, forKey: Keys.monitorCurvature) }
+    }
+
+    /// Gap between the screens as a share of the screen width.
+    @Published var monitorGap: Double {
+        didSet { defaults.set(monitorGap, forKey: Keys.monitorGap) }
+    }
+    static let defaultMonitorCurvature = 1.0
+    static let defaultMonitorGap = 0.03
+
     /// The mode used when the glasses are turned on; never `.laptopOnly`.
     @Published var glassesMode: ViewMode {
         didSet { defaults.set(glassesMode.rawValue, forKey: Keys.glassesMode) }
@@ -138,6 +158,9 @@ final class Settings: ObservableObject {
         self.spatialFieldOfView = defaults.object(forKey: Keys.fieldOfView) as? Double
         self.spatialScanOutTime = defaults.object(forKey: Keys.scanOutTime) as? Double ?? Self.defaultScanOutTime
         self.travelMode = defaults.bool(forKey: Keys.travelMode)
+        self.monitorCount = min(max(defaults.object(forKey: Keys.monitorCount) as? Int ?? 1, 1), 3)
+        self.monitorCurvature = defaults.object(forKey: Keys.monitorCurvature) as? Double ?? Self.defaultMonitorCurvature
+        self.monitorGap = defaults.object(forKey: Keys.monitorGap) as? Double ?? Self.defaultMonitorGap
 
         let oldDefault: ViewMode = defaults.object(forKey: Keys.spatialAsMain) == nil
             || defaults.bool(forKey: Keys.spatialAsMain) ? .glassesOnly : .extended

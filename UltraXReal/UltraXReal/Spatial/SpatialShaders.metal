@@ -8,6 +8,9 @@ struct SpatialUniforms {
     float2 viewSpan;           // change of it to the bottom right pixel
     float3 scanRotation;       // head rotation from the middle to the bottom row
     float offsetScale;         // scale of the lens offsets
+    float3 planeCenter;        // middle of the screen, distance 1 = in front
+    float3 planeRight;         // unit vector along the screen to the right
+    float3 planeNormal;        // unit vector away from the user
 };
 
 struct VertexOut {
@@ -82,7 +85,12 @@ fragment float4 spatialFragment(
     float3 local = float3(1.0, view.x, view.y);
     local += cross(uniforms.scanRotation * (in.texCoord.y * 2.0 - 1.0), local);
     float3 ray = uniforms.headRotation * local;
-    float2 hit = ray.yz / max(ray.x, 1e-4);
+
+    // Where the ray meets the screen, in screen coordinates (z down is the same for all)
+    float facing = dot(ray, uniforms.planeNormal);
+    float3 point = ray * (dot(uniforms.planeCenter, uniforms.planeNormal) / max(facing, 1e-4));
+    float3 onScreen = point - uniforms.planeCenter;
+    float2 hit = float2(dot(onScreen, uniforms.planeRight), onScreen.z);
     float2 uv = hit / uniforms.displayHalfExtent * 0.5 + 0.5;
     float2 dx = dfdx(uv);
     float2 dy = dfdy(uv);
@@ -91,7 +99,7 @@ fragment float4 spatialFragment(
     float2 pixel = max(sqrt(dx * dx + dy * dy), 1e-6);
     float2 inside = min(uv, 1.0 - uv) / pixel;
     float coverage = smoothstep(0.0, 4.0, min(inside.x, inside.y));
-    if (ray.x <= 0.0 || coverage <= 0.0) {
+    if (facing <= 0.0 || coverage <= 0.0) {
         return float4(0, 0, 0, 1);
     }
 
