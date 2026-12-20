@@ -59,8 +59,53 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Glasses plugged in or out
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.updateGlassesBlank() }
+        ) { [weak self] _ in
+            self?.updateGlassesBlank()
+            self?.keepSensorRunning()
+        }
         updateGlassesBlank()
+        keepSensorRunning()
+    }
+
+    // MARK: - Sensor
+
+    /// Calibrations open the sensor themselves; it can only be opened once.
+    private var sensorReleased = false
+    private var sensorRetry: DispatchWorkItem?
+
+    /// The sensor runs whenever the glasses are connected, also while they only lie on the
+    /// table: that is when it learns its error at the current temperature. Without this it
+    /// would hardly ever learn, since the glasses are always moving while worn.
+    private func keepSensorRunning(attempt: Int = 0) {
+        sensorRetry?.cancel()
+        sensorRetry = nil
+        guard settings.setupCompleted, !sensorReleased, imuService?.isRunning != true else { return }
+        imuService?.stop()
+        imuService = nil
+        guard spatialTracker == nil, XRealIMUService.isDeviceAvailable() else { return }
+        let imu = XRealIMUService()
+        if imu.start() {
+            imuService = imu
+        } else if attempt < 5 {
+            // Right after plugging in or waking up the sensor may not answer yet
+            let retry = DispatchWorkItem { [weak self] in self?.keepSensorRunning(attempt: attempt + 1) }
+            sensorRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: retry)
+        }
+    }
+
+    private func releaseSensor() {
+        sensorReleased = true
+        sensorRetry?.cancel()
+        if spatialTracker == nil {
+            imuService?.stop()
+            imuService = nil
+        }
+    }
+
+    private func resumeSensor() {
+        sensorReleased = false
+        keepSensorRunning()
     }
 
     /// What the laptop and the glasses show right now; nil in the static ultrawide mode.
@@ -90,6 +135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isSpatialActive {
             disableSpatialMode()
         }
+        imuService?.stop()
     }
 
     // MARK: - Menu
@@ -312,13 +358,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showSetupGuide() {
         guard !isSpatialActive, !isStarting else { return }
         if setupGuide == nil {
+            releaseSensor()
             let guide = SetupGuide(onStart: { [weak self] in
                 self?.settings.setupCompleted = true
                 self?.setupGuide?.close()
                 self?.toggleSpatialDisplay()
             }, onClose: { [weak self] in
                 // Not right away: the window is still closing
-                DispatchQueue.main.async { self?.setupGuide = nil }
+                DispatchQueue.main.async {
+                    self?.setupGuide = nil
+                    self?.resumeSensor()
+                }
             })
             guide.model.onPracticing = { [weak self] practicing in
                 if practicing { self?.registerHotKeys() } else { self?.unregisterHotKeys() }
@@ -441,8 +491,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 3. Head tracking keeps running across mode changes
         var newTracker: SpatialTracker?
         if spatialTracker == nil {
-            let imu = XRealIMUService()
-            guard imu.start() else {
+            let imu = imuService?.isRunning == true ? imuService! : XRealIMUService()
+            imuService = nil
+            guard imu.isRunning || imu.start() else {
                 failSpatialMode(L("The head tracking sensor could not be opened. Unplug the glasses, plug them in again and try once more."))
                 return
             }
@@ -543,7 +594,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The sensor can only be opened once, and the laptop panel has to be visible
         if isSpatialActive { disableSpatialMode() }
         setupGuide?.close()
-        defer { updateGlassesBlank() }
+        releaseSensor()
+        defer {
+            updateGlassesBlank()
+            resumeSensor()
+        }
 
         let imu = XRealIMUService()
         guard imu.start(useStoredCorrection: false) else {
@@ -686,6 +741,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main, using: leave)
         }
+        // The USB connection pauses during sleep: close the sensor and open it again after
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.spatialTracker == nil else { return }
+            self.sensorRetry?.cancel()
+            self.imuService?.stop()
+            self.imuService = nil
+        }
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.keepSensorRunning() }
+        }
     }
 
     private func disableSpatialMode(restarting: Bool = false) {
@@ -706,8 +772,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         spatialRenderer?.stop()
         spatialRenderer = nil
         spatialTracker = nil
-        imuService?.stop()
-        imuService = nil
+        // The sensor keeps running and learning while the glasses are connected
+        if sensorReleased {
+            imuService?.stop()
+            imuService = nil
+        }
 
         displayManager.disable()
         isStarting = false

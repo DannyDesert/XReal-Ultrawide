@@ -24,7 +24,7 @@ final class XRealIMUService: ObservableObject {
 
     private var device: UnsafeMutablePointer<device_imu_type>?
     private var readQueue: DispatchQueue?
-    private var isRunning = false
+    private(set) var isRunning = false
 
     private let poseLock = NSLock()
     private var latestPose = HeadPose()
