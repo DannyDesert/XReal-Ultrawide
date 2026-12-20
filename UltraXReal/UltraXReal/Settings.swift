@@ -2,6 +2,23 @@ import Foundation
 import ServiceManagement
 
 /// Persists user preferences via UserDefaults.
+/// What the laptop and the glasses show.
+enum ViewMode: String, CaseIterable {
+    case laptopOnly, glassesOnly, mirror, extended
+
+    /// Whether the desktop is shown on a virtual screen of its own.
+    var usesCanvas: Bool { self == .glassesOnly || self == .extended }
+
+    var symbol: String {
+        switch self {
+        case .laptopOnly: return "laptopcomputer"
+        case .glassesOnly: return "eyeglasses"
+        case .mirror: return "rectangle.on.rectangle"
+        case .extended: return "plus.rectangle.on.rectangle"
+        }
+    }
+}
+
 final class Settings: ObservableObject {
 
     static let shared = Settings()
@@ -16,7 +33,8 @@ final class Settings: ObservableObject {
         static let sensitivity = "spatialSensitivity"
         static let displayLatency = "spatialDisplayLatency"
         static let fieldOfView = "spatialFieldOfView"
-        static let spatialAsMain = "spatialAsMainDisplay"
+        static let spatialAsMain = "spatialAsMainDisplay"  // before view modes
+        static let glassesMode = "glassesMode"
         static let displaySize = "spatialDisplaySize"
         static let spatialResolution = "spatialResolution"
         static let expertMode = "expertMode"
@@ -63,9 +81,9 @@ final class Settings: ObservableObject {
         didSet { defaults.set(spatialFieldOfView, forKey: Keys.fieldOfView) }
     }
 
-    /// Show the whole desktop in the glasses and black out the laptop panel.
-    @Published var spatialAsMainDisplay: Bool {
-        didSet { defaults.set(spatialAsMainDisplay, forKey: Keys.spatialAsMain) }
+    /// The mode used when the glasses are turned on; never `.laptopOnly`.
+    @Published var glassesMode: ViewMode {
+        didSet { defaults.set(glassesMode.rawValue, forKey: Keys.glassesMode) }
     }
 
     /// Width of the floating display relative to the field of view.
@@ -101,8 +119,10 @@ final class Settings: ObservableObject {
         self.spatialDisplayLatency = defaults.object(forKey: Keys.displayLatency) as? Double ?? Self.defaultDisplayLatency
         self.spatialFieldOfView = defaults.object(forKey: Keys.fieldOfView) as? Double ?? Self.defaultFieldOfView
 
-        self.spatialAsMainDisplay = defaults.object(forKey: Keys.spatialAsMain) == nil
-            || defaults.bool(forKey: Keys.spatialAsMain)
+        let oldDefault: ViewMode = defaults.object(forKey: Keys.spatialAsMain) == nil
+            || defaults.bool(forKey: Keys.spatialAsMain) ? .glassesOnly : .extended
+        let mode = ViewMode(rawValue: defaults.string(forKey: Keys.glassesMode) ?? "") ?? oldDefault
+        self.glassesMode = mode == .laptopOnly ? .glassesOnly : mode
 
         let size = defaults.double(forKey: Keys.displaySize)
         self.spatialDisplaySize = size > 0 ? size : 1.0

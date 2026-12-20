@@ -14,7 +14,7 @@ struct SpatialUniforms {
     var displayHalfExtent: SIMD2<Float> // half extent of the display at distance 1
 }
 
-/// Captures the virtual display via ScreenCaptureKit, applies head-tracking
+/// Captures the canvas or the laptop display via ScreenCaptureKit, applies head-tracking
 /// viewport transform in Metal, and renders to a fullscreen window on the XReal Air.
 final class SpatialRenderer: NSObject, ObservableObject {
 
@@ -30,7 +30,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
     private var screenObserver: NSObjectProtocol?
 
-    private let virtualDisplayID: CGDirectDisplayID
+    private let sourceDisplayID: CGDirectDisplayID
     private let spatialTracker: SpatialTracker
 
     // Metal
@@ -77,11 +77,11 @@ final class SpatialRenderer: NSObject, ObservableObject {
         return SIMD2(16, 9) * half / Float(337).squareRoot()
     }
 
-    init(virtualDisplayID: CGDirectDisplayID,
+    init(sourceDisplayID: CGDirectDisplayID,
          spatialTracker: SpatialTracker,
          canvasWidth: Int = 3840,
          canvasHeight: Int = 2160) {
-        self.virtualDisplayID = virtualDisplayID
+        self.sourceDisplayID = sourceDisplayID
         self.spatialTracker = spatialTracker
         self.canvasWidth = canvasWidth
         self.canvasHeight = canvasHeight
@@ -273,7 +273,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
     private func findXRealScreen() -> NSScreen? {
         // Match NSScreen to XReal Air display by CGDirectDisplayID
-        if let xrealDisplayID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: virtualDisplayID) {
+        if let xrealDisplayID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: sourceDisplayID) {
             for screen in NSScreen.screens {
                 if let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
                    screenNumber == xrealDisplayID {
@@ -285,7 +285,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
         // Fallback: first external non-builtin screen that isn't our virtual display
         for screen in NSScreen.screens {
             if let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
-                if CGDisplayIsBuiltin(screenNumber) == 0 && screenNumber != virtualDisplayID {
+                if CGDisplayIsBuiltin(screenNumber) == 0 && screenNumber != sourceDisplayID && screenNumber != CGMainDisplayID() {
                     return screen
                 }
             }
@@ -302,7 +302,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
         for attempt in 0..<10 {
             if attempt > 0 { try await Task.sleep(nanoseconds: 300_000_000) }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            found = content.displays.first { $0.displayID == virtualDisplayID }
+            found = content.displays.first { $0.displayID == sourceDisplayID }
             if found != nil { break }
         }
         guard let display = found else { throw SpatialRendererError.displayNotFound }
@@ -367,7 +367,7 @@ extension SpatialRenderer {
     private func keepCursorOffGlasses() {
         guard let glasses = outputDisplayID,
               let cursor = CGEvent(source: nil)?.location else { return }
-        let canvas = CGDisplayBounds(virtualDisplayID)
+        let canvas = CGDisplayBounds(sourceDisplayID)
         guard CGDisplayBounds(glasses).contains(cursor) else {
             cursorWasOnCanvas = canvas.contains(cursor)
             return
@@ -416,7 +416,8 @@ extension SpatialRenderer {
         var uniforms = SpatialUniforms(
             headRotation: simd_float3x3(state.orientation),
             tanHalfFOV: tanHalfFOV,
-            displayHalfExtent: tanHalfFOV * Float(state.displaySize)
+            // The display keeps the aspect ratio of what is captured
+            displayHalfExtent: SIMD2(1, Float(canvasHeight) / Float(canvasWidth)) * tanHalfFOV.x * Float(state.displaySize)
         )
 
         // Render

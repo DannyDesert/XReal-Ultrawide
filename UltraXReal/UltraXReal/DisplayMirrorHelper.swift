@@ -100,16 +100,25 @@ enum DisplayMirrorHelper {
         return ids.prefix(Int(count)).first { CGDisplayIsBuiltin($0) != 0 }
     }
 
-    /// Make the canvas the main display and let the laptop panel mirror it, so that the whole
-    /// desktop is shown in the glasses. macOS reverts this when the app exits or crashes.
+    /// All displays except the given ones.
+    static func otherDisplays(excluding excluded: [CGDirectDisplayID]) -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).filter { !excluded.contains($0) }
+    }
+
+    /// Make the canvas the main display and let the laptop panel and every other monitor
+    /// mirror it, so that the whole desktop is shown in the glasses. macOS reverts this when
+    /// the app exits or crashes.
     @discardableResult
     static func arrangeAsMain(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
         let canvas = CGDisplayBounds(canvasID)
         var ok = CGConfigureDisplayOrigin(config, canvasID, 0, 0) == .success
-        if let builtin = builtinDisplay() {
-            ok = ok && CGConfigureDisplayMirrorOfDisplay(config, builtin, canvasID) == .success
+        for other in otherDisplays(excluding: [canvasID, glassesID]) {
+            ok = ok && CGConfigureDisplayMirrorOfDisplay(config, other, canvasID) == .success
         }
         ok = ok && CGConfigureDisplayOrigin(config, glassesID, Int32(canvas.width), Int32(canvas.height)) == .success
         guard ok else {
@@ -119,10 +128,47 @@ enum DisplayMirrorHelper {
         return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
     }
 
-    static func isArrangedAsMain(canvasID: CGDirectDisplayID) -> Bool {
-        guard CGMainDisplayID() == canvasID else { return false }
-        guard let builtin = builtinDisplay() else { return true }  // lid closed
-        return CGDisplayMirrorsDisplay(builtin) == canvasID
+    static func isArrangedAsMain(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+        CGMainDisplayID() == canvasID
+            && otherDisplays(excluding: [canvasID, glassesID]).allSatisfy { CGDisplayMirrorsDisplay($0) == canvasID }
+    }
+
+    /// The display whose picture the glasses show in the mirror mode.
+    static func mirrorSource(glassesID: CGDirectDisplayID) -> CGDirectDisplayID? {
+        let main = CGMainDisplayID()
+        if main != glassesID { return main }
+        return builtinDisplay() ?? otherDisplays(excluding: [glassesID]).first
+    }
+
+    /// Move the glasses out of the way of the mouse: they only touch a corner of the source.
+    @discardableResult
+    static func arrangeForMirror(sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        let source = CGDisplayBounds(sourceID)
+        guard CGConfigureDisplayOrigin(config, glassesID, Int32(source.maxX), Int32(source.maxY)) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
+    }
+
+    static func isArrangedForMirror(sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+        let source = CGDisplayBounds(sourceID)
+        return CGDisplayBounds(glassesID).origin == CGPoint(x: source.maxX, y: source.maxY)
+    }
+
+    /// Let the glasses show a copy of the laptop, so that no window and no mouse can get lost
+    /// in them. Reverts when the app exits.
+    @discardableResult
+    static func mirrorGlasses(_ glassesID: CGDirectDisplayID, of sourceID: CGDirectDisplayID) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        guard CGConfigureDisplayMirrorOfDisplay(config, glassesID, sourceID) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
     }
 
     /// Whether the canvas touches the main display, i.e. the glasses are not in between.
@@ -154,20 +200,22 @@ enum DisplayMirrorHelper {
 
 private let kCGNullDirectDisplay: CGDirectDisplayID = 0
 
-/// Blacks out the laptop panel while the desktop is shown in the glasses.
+/// Blacks out the laptop panel and other monitors while the desktop is shown in the glasses.
 ///
 /// Uses the gamma table because macOS restores it when the process ends for any reason.
 /// A watchdog ends the process if the main thread hangs, so the panel always comes back.
-final class LaptopPanelBlackout {
+final class PanelBlackout {
     private let canvasID: CGDirectDisplayID
+    private let glassesID: CGDirectDisplayID
     private var refreshTimer: Timer?
     private var watchdog: DispatchSourceTimer?
     private let lock = NSLock()
     private var lastHeartbeat = DispatchTime.now()
     private static let hangTimeout = 8.0
 
-    init(canvasID: CGDirectDisplayID) {
+    init(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
         self.canvasID = canvasID
+        self.glassesID = glassesID
     }
 
     deinit {
@@ -192,11 +240,12 @@ final class LaptopPanelBlackout {
         CGDisplayRestoreColorSyncSettings()
     }
 
-    /// Only ever black while the panel shows nothing but a copy of the canvas.
+    /// Only ever black while the panels show nothing but a copy of the canvas.
     private func refresh() {
-        guard let builtin = DisplayMirrorHelper.builtinDisplay() else { return }
-        if DisplayMirrorHelper.isArrangedAsMain(canvasID: canvasID) {
-            CGSetDisplayTransferByFormula(builtin, 0, 0, 1, 0, 0, 1, 0, 0, 1)
+        if DisplayMirrorHelper.isArrangedAsMain(canvasID: canvasID, glassesID: glassesID) {
+            for panel in DisplayMirrorHelper.otherDisplays(excluding: [canvasID, glassesID]) {
+                CGSetDisplayTransferByFormula(panel, 0, 0, 1, 0, 0, 1, 0, 0, 1)
+            }
         } else {
             CGDisplayRestoreColorSyncSettings()
         }
@@ -225,5 +274,35 @@ final class LaptopPanelBlackout {
         }
         timer.resume()
         watchdog = timer
+    }
+}
+
+/// Keeps the glasses black in the "laptop only" mode. They mirror the laptop, so nothing can
+/// get lost in them. macOS undoes both when the app ends.
+final class GlassesBlank {
+    let glassesID: CGDirectDisplayID
+    private var timer: Timer?
+
+    init?(glassesID: CGDirectDisplayID) {
+        guard let source = DisplayMirrorHelper.mirrorSource(glassesID: glassesID),
+              DisplayMirrorHelper.mirrorGlasses(glassesID, of: source) else { return nil }
+        self.glassesID = glassesID
+        refresh()
+        // macOS can reset the gamma table, e.g. for Night Shift
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        guard let timer else { return }
+        timer.invalidate()
+        self.timer = nil
+        CGDisplayRestoreColorSyncSettings()
+        CGRestorePermanentDisplayConfiguration()
+    }
+
+    private func refresh() {
+        CGSetDisplayTransferByFormula(glassesID, 0, 0, 1, 0, 0, 1, 0, 0, 1)
     }
 }

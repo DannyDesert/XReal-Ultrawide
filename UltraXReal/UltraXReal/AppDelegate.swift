@@ -23,17 +23,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var displayObserver: NSObjectProtocol?
     private var displayCheck: DispatchWorkItem?
     private var rearrangeAttempts = 0
-    private var panelBlackout: LaptopPanelBlackout?
+    private var panelBlackout: PanelBlackout?
+    private var glassesBlank: GlassesBlank?
+    /// Set while the displays are being restored or another mode is about to start.
+    private var blankHeld = false
     private var tuningPanel: TrackingTuningPanel?
     private var setupGuide: SetupGuide?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "UltraXReal")
-            button.image?.isTemplate = true
-        }
+        updateIcon()
 
         installHotKeyHandler()
         leaveSpatialModeWhenLocked()
@@ -53,6 +53,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !settings.setupCompleted {
             showSetupGuide()
         }
+
+        // Glasses plugged in or out
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.updateGlassesBlank() }
+        updateGlassesBlank()
+    }
+
+    /// What the laptop and the glasses show right now; nil in the static ultrawide mode.
+    private var currentMode: ViewMode? {
+        if isSpatialActive || isStarting { return settings.glassesMode }
+        return displayManager.isActive ? nil : .laptopOnly
+    }
+
+    /// In the "laptop only" mode the glasses are black while they are connected.
+    private func updateGlassesBlank() {
+        let glasses = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: displayManager.currentDisplayID)
+        let wanted = settings.setupCompleted && currentMode == .laptopOnly && !settings.displayWasEnabled
+            && !blankHeld && glasses != nil
+        if wanted, glassesBlank?.glassesID == glasses { return }
+        glassesBlank?.stop()
+        glassesBlank = nil
+        if wanted, let glasses { glassesBlank = GlassesBlank(glassesID: glasses) }
+        updateIcon()
+    }
+
+    private func stopGlassesBlank() {
+        glassesBlank?.stop()
+        glassesBlank = nil
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -76,26 +105,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
-        // --- What you need on the go ---
-        if isSpatialActive {
-            add(L("Stop Showing in Glasses"), #selector(toggleSpatialDisplay), to: menu, shortcut: "x")
-        } else {
-            add(L("Show Screen in Glasses"), #selector(toggleSpatialDisplay), to: menu,
-                enabled: glassesConnected && !isStarting)
+        // --- What the laptop and the glasses show ---
+        let mode = currentMode
+        for (value, title, hint) in [
+            (ViewMode.laptopOnly, L("Laptop Only"), L("The glasses stay dark")),
+            (.glassesOnly, L("Glasses Only"), L("Your desktop is only visible in the glasses")),
+            (.mirror, L("Same Picture on Both"), L("The glasses show your laptop screen")),
+            (.extended, L("Glasses as Second Screen"), L("The glasses are an additional screen")),
+        ] {
+            let usable = value == .laptopOnly ? !isStarting : glassesConnected && !isStarting
+            let item = add(title, #selector(selectMode(_:)), to: menu, enabled: usable, checked: mode == value,
+                           shortcut: value == .laptopOnly && isSpatialActive ? "x" : "", hint: hint)
+            item.representedObject = value.rawValue
+            item.image = NSImage(systemSymbolName: value.symbol, accessibilityDescription: nil)
         }
+        menu.addItem(.separator())
         add(L("Center Picture"), #selector(recenterSpatial), to: menu, enabled: isSpatialActive, shortcut: "r",
             hint: L("Moves the picture to where you are looking"))
         menu.addItem(.separator())
-
-        let laptop = addSubmenu(L("Laptop Screen"), to: menu)
-        for (title, hint, asMain) in [
-            (L("Dark"), L("Your desktop is only visible in the glasses"), true),
-            (L("Stays On"), L("The glasses are an additional screen"), false),
-        ] {
-            let item = add(title, #selector(changeLaptopScreen(_:)), to: laptop,
-                           checked: settings.spatialAsMainDisplay == asMain, hint: hint)
-            item.representedObject = asMain
-        }
 
         let size = addSubmenu(L("Picture Size"), to: menu)
         let percent = Int((settings.spatialDisplaySize * 100).rounded())
@@ -224,6 +251,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settings.displayWasEnabled = false
             settings.spatialMode = false
         } else {
+            stopGlassesBlank()
             displayManager.enable(resolution: settings.selectedResolution)
             settings.displayWasEnabled = true
             settings.spatialMode = false
@@ -234,7 +262,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.updateIcon()
+            self?.updateGlassesBlank()
         }
     }
 
@@ -299,9 +327,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func enableSpatialMode() {
         guard !isSpatialActive, !isStarting else { return }
         setupGuide?.close()
+        blankHeld = false
 
         // Without this permission the output window would just cover the glasses in black
         guard CGPreflightScreenCaptureAccess() else {
+            updateGlassesBlank()
             CGRequestScreenCaptureAccess()
             DispatchQueue.main.async { [weak self] in
                 self?.showScreenRecordingAlert()
@@ -320,30 +350,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         isStarting = true
-
-        // 1. Create large canvas virtual display
+        stopGlassesBlank()
+        let mode = settings.glassesMode
         let resolution = settings.spatialResolution
-        displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height),
-                                           pixelScale: UInt32(resolution.pixelScale))
 
-        // 2. Wait for display, then set up the spatial pipeline
+        // 1. In the canvas modes the desktop gets a virtual screen of its own
+        if mode.usesCanvas {
+            displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height),
+                                               pixelScale: UInt32(resolution.pixelScale))
+        }
+
+        // 2. Wait until the displays have settled, then set up the pipeline
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self, self.isStarting else { return }
-            guard let virtualID = self.displayManager.currentDisplayID else {
+            let canvasID = self.displayManager.currentDisplayID
+            if mode.usesCanvas, canvasID == nil {
                 self.failSpatialMode(L("The virtual screen could not be created."))
                 return
             }
 
-            // Unmirror XReal Air — spatial mode renders directly
-            if let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: virtualID) {
+            // The glasses are an extended display of their own; the picture is drawn into them
+            if let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID) {
                 DisplayMirrorHelper.unmirror(displayID: xrealID)
             }
-
-            guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: virtualID) else {
+            guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: canvasID),
+                  let sourceID = canvasID ?? DisplayMirrorHelper.mirrorSource(glassesID: xrealID) else {
                 self.failSpatialMode(L("The glasses show no picture. Unplug them, plug them in again and try once more."))
                 return
             }
-            self.applySpatialLayout(canvasID: virtualID, glassesID: xrealID)
+            self.applySpatialLayout(mode: mode, sourceID: sourceID, glassesID: xrealID)
 
             // 3. Start IMU
             let imu = XRealIMUService()
@@ -359,19 +394,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.applyTrackingOptions()
 
             // 5. Start renderer
+            let size = mode.usesCanvas
+                ? (resolution.width * resolution.pixelScale, resolution.height * resolution.pixelScale)
+                : Self.captureSize(of: sourceID)
             let renderer = SpatialRenderer(
-                virtualDisplayID: virtualID,
+                sourceDisplayID: sourceID,
                 spatialTracker: tracker,
-                canvasWidth: resolution.width * resolution.pixelScale,
-                canvasHeight: resolution.height * resolution.pixelScale
+                canvasWidth: size.0,
+                canvasHeight: size.1
             )
             renderer.onFailure = { [weak self] message in
                 self?.failSpatialMode(message)
             }
             // Only go dark once the desktop is really visible in the glasses
             renderer.onFirstFrame = { [weak self] in
-                guard let self, self.isSpatialActive, self.settings.spatialAsMainDisplay else { return }
-                let blackout = LaptopPanelBlackout(canvasID: virtualID)
+                guard let self, self.isSpatialActive, mode == .glassesOnly else { return }
+                let blackout = PanelBlackout(canvasID: sourceID, glassesID: xrealID)
                 blackout.start()
                 self.panelBlackout = blackout
                 #if DEBUG
@@ -386,7 +424,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.isStarting = false
             self.isSpatialActive = true
             self.registerHotKeys()
-            self.watchDisplays(canvasID: virtualID, glassesID: xrealID)
+            self.watchDisplays(mode: mode, sourceID: sourceID, glassesID: xrealID)
             self.settings.displayWasEnabled = true
             self.settings.spatialMode = true
 
@@ -397,6 +435,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 tracker.recenter()
             }
         }
+    }
+
+    /// Pixels captured from a real display: its full resolution, at most 4K wide.
+    private static func captureSize(of display: CGDirectDisplayID) -> (Int, Int) {
+        guard let mode = CGDisplayCopyDisplayMode(display), mode.pixelWidth > 0 else {
+            return (CGDisplayPixelsWide(display), CGDisplayPixelsHigh(display))
+        }
+        let scale = min(1, 3840 / Double(mode.pixelWidth))
+        return (Int(Double(mode.pixelWidth) * scale) & ~1, Int(Double(mode.pixelHeight) * scale) & ~1)
     }
 
     private func offerCalibration(serial: String) {
@@ -420,6 +467,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The sensor can only be opened once, and the laptop panel has to be visible
         if isSpatialActive { disableSpatialMode() }
         setupGuide?.close()
+        defer { updateGlassesBlank() }
 
         let imu = XRealIMUService()
         guard imu.start(useStoredCorrection: false) else {
@@ -486,47 +534,66 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if alert.runModal() == .alertFirstButtonReturn { openScreenRecordingSettings() }
     }
 
-    private func applySpatialLayout(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
-        let resolution = settings.spatialResolution
-        displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height,
-                                                 pixelScale: resolution.pixelScale)
-        let arranged = settings.spatialAsMainDisplay
-            ? DisplayMirrorHelper.arrangeAsMain(canvasID: canvasID, glassesID: glassesID)
-            : DisplayMirrorHelper.arrangeForSpatial(canvasID: canvasID, glassesID: glassesID)
+    private func applySpatialLayout(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+        let arranged: Bool
+        switch mode {
+        case .glassesOnly, .extended:
+            let resolution = settings.spatialResolution
+            displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height,
+                                                     pixelScale: resolution.pixelScale)
+            arranged = mode == .glassesOnly
+                ? DisplayMirrorHelper.arrangeAsMain(canvasID: sourceID, glassesID: glassesID)
+                : DisplayMirrorHelper.arrangeForSpatial(canvasID: sourceID, glassesID: glassesID)
+        case .mirror:
+            arranged = DisplayMirrorHelper.arrangeForMirror(sourceID: sourceID, glassesID: glassesID)
+        case .laptopOnly:
+            arranged = true
+        }
         if !arranged {
             print("[Spatial] Could not arrange displays")
         }
     }
 
-    /// Leave spatial mode when the glasses are unplugged, and restore the layout when
-    /// macOS resets it.
-    private func watchDisplays(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+    private func isArranged(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) -> Bool {
+        switch mode {
+        case .glassesOnly:
+            return CGDisplayPixelsWide(sourceID) == settings.spatialResolution.width
+                && DisplayMirrorHelper.isArrangedAsMain(canvasID: sourceID, glassesID: glassesID)
+        case .extended:
+            return CGDisplayPixelsWide(sourceID) == settings.spatialResolution.width
+                && DisplayMirrorHelper.isArrangedForSpatial(canvasID: sourceID)
+        case .mirror:
+            return DisplayMirrorHelper.isArrangedForMirror(sourceID: sourceID, glassesID: glassesID)
+        case .laptopOnly:
+            return true
+        }
+    }
+
+    /// Leave when the glasses are unplugged, and restore the layout when macOS resets it.
+    private func watchDisplays(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
         rearrangeAttempts = 0
         displayObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.scheduleDisplayCheck(canvasID: canvasID, glassesID: glassesID)
+            self?.scheduleDisplayCheck(mode: mode, sourceID: sourceID, glassesID: glassesID)
         }
-        scheduleDisplayCheck(canvasID: canvasID, glassesID: glassesID)
+        scheduleDisplayCheck(mode: mode, sourceID: sourceID, glassesID: glassesID)
     }
 
-    private func scheduleDisplayCheck(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
+    private func scheduleDisplayCheck(mode: ViewMode, sourceID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
         displayCheck?.cancel()
         let check = DispatchWorkItem { [weak self] in
             guard let self, self.isSpatialActive else { return }
-            guard CGDisplayIsOnline(glassesID) != 0, CGDisplayIsOnline(canvasID) != 0 else {
+            guard CGDisplayIsOnline(glassesID) != 0, CGDisplayIsOnline(sourceID) != 0 else {
                 self.disableSpatialMode()
                 return
             }
-            if CGDisplayPixelsWide(canvasID) == self.settings.spatialResolution.width,
-               self.settings.spatialAsMainDisplay
-                   ? DisplayMirrorHelper.isArrangedAsMain(canvasID: canvasID)
-                   : DisplayMirrorHelper.isArrangedForSpatial(canvasID: canvasID) {
+            if self.isArranged(mode: mode, sourceID: sourceID, glassesID: glassesID) {
                 self.rearrangeAttempts = 0
             } else if self.rearrangeAttempts < 3 {
                 self.rearrangeAttempts += 1
-                self.applySpatialLayout(canvasID: canvasID, glassesID: glassesID)
-                self.scheduleDisplayCheck(canvasID: canvasID, glassesID: glassesID)
+                self.applySpatialLayout(mode: mode, sourceID: sourceID, glassesID: glassesID)
+                self.scheduleDisplayCheck(mode: mode, sourceID: sourceID, glassesID: glassesID)
             }
         }
         displayCheck = check
@@ -545,7 +612,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func disableSpatialMode() {
+    private func disableSpatialMode(restarting: Bool = false) {
         // First of all, make the laptop panel visible again
         panelBlackout?.stop()
         panelBlackout = nil
@@ -557,6 +624,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             displayObserver = nil
         }
         unregisterHotKeys()
+        blankHeld = true
 
         spatialRenderer?.stop()
         spatialRenderer = nil
@@ -572,8 +640,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             // Back to the user's own display arrangement and mirroring
-            if self?.isSpatialActive == false, self?.isStarting == false { CGRestorePermanentDisplayConfiguration() }
-            self?.updateIcon()
+            guard let self, !self.isSpatialActive, !self.isStarting else { return }
+            CGRestorePermanentDisplayConfiguration()
+            if !restarting {
+                self.blankHeld = false
+                self.updateGlassesBlank()
+            }
         }
     }
 
@@ -596,15 +668,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restartSpatialMode()
     }
 
-    @objc private func changeLaptopScreen(_ sender: NSMenuItem) {
-        guard let asMain = sender.representedObject as? Bool, asMain != settings.spatialAsMainDisplay else { return }
-        settings.spatialAsMainDisplay = asMain
-        restartSpatialMode()
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = ViewMode(rawValue: raw),
+              mode != currentMode, !isStarting else { return }
+        if mode == .laptopOnly {
+            if isSpatialActive {
+                disableSpatialMode()
+            } else if displayManager.isActive {
+                toggleStaticDisplay()
+            }
+            return
+        }
+        settings.glassesMode = mode
+        if isSpatialActive {
+            restartSpatialMode()
+        } else {
+            toggleSpatialDisplay()
+        }
     }
 
     private func restartSpatialMode() {
         if isSpatialActive {
-            disableSpatialMode()
+            disableSpatialMode(restarting: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self, !self.isSpatialActive, !self.displayManager.isActive else { return }
                 self.enableSpatialMode()
@@ -732,19 +817,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Icon
 
     private func updateIcon() {
-        if let button = statusItem.button {
-            if isSpatialActive {
-                let image = NSImage(systemSymbolName: "view.3d", accessibilityDescription: "UltraXReal Spatial")
-                let config = NSImage.SymbolConfiguration(paletteColors: [.systemCyan])
-                button.image = image?.withSymbolConfiguration(config)
-            } else if displayManager.isActive {
-                let image = NSImage(systemSymbolName: "display", accessibilityDescription: "UltraXReal Active")
-                let config = NSImage.SymbolConfiguration(paletteColors: [.systemGreen])
-                button.image = image?.withSymbolConfiguration(config)
-            } else {
-                button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "UltraXReal")
-                button.image?.isTemplate = true
-            }
+        guard let button = statusItem.button else { return }
+        if let mode = currentMode {
+            button.image = NSImage(systemSymbolName: mode.symbol, accessibilityDescription: "UltraXReal")
+            button.image?.isTemplate = true
+        } else {
+            let image = NSImage(systemSymbolName: "display", accessibilityDescription: "UltraXReal")
+            button.image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.systemGreen]))
         }
     }
 }

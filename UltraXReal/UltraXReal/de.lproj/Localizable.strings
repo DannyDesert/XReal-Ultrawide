@@ -3,14 +3,10 @@
 "Ultrawide screen is on" = "Breitbild-Bildschirm ist an";
 "Glasses connected, ready" = "Brille verbunden, bereit";
 "Please connect your glasses" = "Bitte Brille anschließen";
-"Stop Showing in Glasses" = "Anzeige in der Brille beenden";
 "Show Screen in Glasses" = "Bildschirm in der Brille zeigen";
 "Center Picture" = "Bild zentrieren";
 "Moves the picture to where you are looking" = "Holt das Bild dorthin, wo du hinschaust";
-"Laptop Screen" = "Laptop-Bildschirm";
-"Dark" = "Dunkel";
 "Your desktop is only visible in the glasses" = "Dein Schreibtisch ist nur in der Brille zu sehen";
-"Stays On" = "Bleibt an";
 "The glasses are an additional screen" = "Die Brille ist ein zusätzlicher Bildschirm";
 "Picture Size" = "Bildgröße";
 "Text Size" = "Schriftgröße";
@@ -105,3 +101,9 @@
 "Allow…" = "Erlauben …";
 "Continue Without Trying" = "Ohne Probe weiter";
 "Continue" = "Weiter";
+"Laptop Only" = "Nur Laptop";
+"Glasses Only" = "Nur Brille";
+"Same Picture on Both" = "Gleiches Bild auf beiden";
+"Glasses as Second Screen" = "Brille als zweiter Bildschirm";
+"The glasses stay dark" = "Die Brille bleibt dunkel";
+"The glasses show your laptop screen" = "Die Brille zeigt deinen Laptop-Bildschirm";
