@@ -20,6 +20,7 @@ final class Settings: ObservableObject {
         static let displaySize = "spatialDisplaySize"
         static let spatialResolution = "spatialResolution"
         static let expertMode = "expertMode"
+        static let setupCompleted = "setupCompleted"
     }
 
     @Published var selectedResolution: DisplayResolution {
@@ -81,6 +82,11 @@ final class Settings: ObservableObject {
         didSet { defaults.set(expertMode, forKey: Keys.expertMode) }
     }
 
+    /// The setup guide was finished once.
+    @Published var setupCompleted: Bool {
+        didSet { defaults.set(setupCompleted, forKey: Keys.setupCompleted) }
+    }
+
     private init() {
         let resRaw = defaults.string(forKey: Keys.resolution) ?? DisplayResolution.ultrawide2560x1080.rawValue
         self.selectedResolution = DisplayResolution(rawValue: resRaw) ?? .ultrawide2560x1080
@@ -102,6 +108,7 @@ final class Settings: ObservableObject {
         self.spatialDisplaySize = size > 0 ? size : 1.0
         self.spatialResolution = SpatialResolution(rawValue: defaults.string(forKey: Keys.spatialResolution) ?? "") ?? .fullHD
         self.expertMode = defaults.bool(forKey: Keys.expertMode)
+        self.setupCompleted = defaults.bool(forKey: Keys.setupCompleted)
     }
 
     private func updateLoginItem() {

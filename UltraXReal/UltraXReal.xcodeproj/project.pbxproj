@@ -33,6 +33,7 @@
 		B1F000010000000000000004 /* ScreenCaptureKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B2F000010000000000000004 /* ScreenCaptureKit.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
 		C10000010000000000000001 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = C20000010000000000000001 /* Localizable.strings */; };
 		D10000010000000000000001 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000001 /* InfoPlist.strings */; };
+		E10000010000000000000001 /* SetupGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000001 /* SetupGuide.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -82,6 +83,7 @@
 		C40000010000000000000001 /* de */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = de; path = de.lproj/Localizable.strings; sourceTree = "<group>"; };
 		D30000010000000000000001 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		D40000010000000000000001 /* de */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = de; path = de.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		E20000010000000000000001 /* SetupGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupGuide.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -114,6 +116,7 @@
 			children = (
 				A20000010000000000000001 /* UltraXRealApp.swift */,
 				A2000001000000000000000D /* AppDelegate.swift */,
+				E20000010000000000000001 /* SetupGuide.swift */,
 				A20000010000000000000003 /* VirtualDisplayManager.swift */,
 				A20000010000000000000004 /* DisplayMirrorHelper.swift */,
 				A20000010000000000000005 /* Settings.swift */,
@@ -289,6 +292,7 @@
 				A10000010000000000000003 /* VirtualDisplayManager.swift in Sources */,
 				A10000010000000000000004 /* DisplayMirrorHelper.swift in Sources */,
 				A10000010000000000000005 /* Settings.swift in Sources */,
+				E10000010000000000000001 /* SetupGuide.swift in Sources */,
 				A10000010000000000000006 /* DisplayResolution.swift in Sources */,
 				A10000010000000000000009 /* AppDelegate.swift in Sources */,
 				B10000010000000000000001 /* XRealIMUService.swift in Sources */,

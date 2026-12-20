@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// Text in the system language. The English text is the key.
-private func L(_ text: String) -> String {
+func L(_ text: String) -> String {
     NSLocalizedString(text, comment: "")
 }
 
@@ -25,6 +25,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var rearrangeAttempts = 0
     private var panelBlackout: LaptopPanelBlackout?
     private var tuningPanel: TrackingTuningPanel?
+    private var setupGuide: SetupGuide?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -49,6 +50,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 toggleStaticDisplay()
             }
+        } else if !settings.setupCompleted {
+            showSetupGuide()
         }
     }
 
@@ -134,6 +137,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(L("Open at Login"), #selector(toggleLaunchAtLogin), to: menu, checked: settings.launchAtLogin)
         menu.addItem(.separator())
 
+        add(L("Setup Guide…"), #selector(showSetupGuide), to: menu, enabled: !isSpatialActive && !isStarting)
         add(L("About UltraXReal"), #selector(showAbout), to: menu)
         add(L("Quit UltraXReal"), #selector(quit), to: menu)
     }
@@ -253,6 +257,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleSpatialDisplay() {
         if isSpatialActive {
             disableSpatialMode()
+        } else if !settings.setupCompleted {
+            // Nobody should sit in front of a dark laptop without knowing the way back
+            showSetupGuide()
         } else {
             // If static mode is active, disable it first
             if displayManager.isActive {
@@ -270,8 +277,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func showSetupGuide() {
+        guard !isSpatialActive, !isStarting else { return }
+        if setupGuide == nil {
+            let guide = SetupGuide(onStart: { [weak self] in
+                self?.settings.setupCompleted = true
+                self?.setupGuide?.close()
+                self?.toggleSpatialDisplay()
+            }, onClose: { [weak self] in
+                // Not right away: the window is still closing
+                DispatchQueue.main.async { self?.setupGuide = nil }
+            })
+            guide.model.onPracticing = { [weak self] practicing in
+                if practicing { self?.registerHotKeys() } else { self?.unregisterHotKeys() }
+            }
+            setupGuide = guide
+        }
+        setupGuide?.show()
+    }
+
     private func enableSpatialMode() {
         guard !isSpatialActive, !isStarting else { return }
+        setupGuide?.close()
 
         // Without this permission the output window would just cover the glasses in black
         guard CGPreflightScreenCaptureAccess() else {
@@ -392,6 +419,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func calibrateTracking() {
         // The sensor can only be opened once, and the laptop panel has to be visible
         if isSpatialActive { disableSpatialMode() }
+        setupGuide?.close()
 
         let imu = XRealIMUService()
         guard imu.start(useStoredCorrection: false) else {
@@ -455,10 +483,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: L("Open System Settings"))
         alert.addButton(withTitle: L("Cancel"))
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn,
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        if alert.runModal() == .alertFirstButtonReturn { openScreenRecordingSettings() }
     }
 
     private func applySpatialLayout(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
@@ -658,7 +683,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Global Hotkeys
 
     // Carbon hotkeys work without the Accessibility permission that a global
-    // NSEvent key monitor needs. They are only registered while spatial mode is active.
+    // NSEvent key monitor needs. They are only registered while spatial mode is active
+    // and while the setup guide lets the user try them.
     private func installHotKeyHandler() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
@@ -669,11 +695,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let app = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
             let id = hotKey.id
             DispatchQueue.main.async {
-                if id == 1 {
-                    app.recenterSpatial()
-                } else if app.isSpatialActive {
-                    app.disableSpatialMode()
+                guard app.isSpatialActive else {
+                    if let shortcut = SetupModel.Shortcut(rawValue: id) { app.setupGuide?.model.press(shortcut) }
+                    return
                 }
+                if id == 1 { app.recenterSpatial() } else { app.disableSpatialMode() }
             }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
