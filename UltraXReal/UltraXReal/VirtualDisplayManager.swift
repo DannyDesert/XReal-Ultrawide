@@ -109,7 +109,7 @@ final class VirtualDisplayManager: ObservableObject {
             width: width, height: height, refreshRate: 60.0
         ) else {
             DispatchQueue.main.async { [weak self] in
-                self?.lastError = "Failed to create spatial display mode."
+                self?.lastError = NSLocalizedString("Failed to create spatial display mode.", comment: "")
                 self?.postErrorNotification(self?.lastError ?? "Unknown error")
             }
             return
@@ -121,7 +121,7 @@ final class VirtualDisplayManager: ObservableObject {
 
         guard let display = CGVirtualDisplay(descriptor: descriptor) else {
             DispatchQueue.main.async { [weak self] in
-                self?.lastError = "Failed to create spatial virtual display."
+                self?.lastError = NSLocalizedString("Failed to create spatial virtual display.", comment: "")
                 self?.postErrorNotification(self?.lastError ?? "Unknown error")
             }
             return
@@ -162,7 +162,7 @@ final class VirtualDisplayManager: ObservableObject {
             refreshRate: resolution.refreshRate
         ) else {
             DispatchQueue.main.async { [weak self] in
-                self?.lastError = "Failed to create display mode."
+                self?.lastError = NSLocalizedString("Failed to create display mode.", comment: "")
                 self?.postErrorNotification(self?.lastError ?? "Unknown error")
             }
             return
@@ -175,7 +175,7 @@ final class VirtualDisplayManager: ObservableObject {
         // Create virtual display
         guard let display = CGVirtualDisplay(descriptor: descriptor) else {
             DispatchQueue.main.async { [weak self] in
-                self?.lastError = "Failed to create virtual display. Ensure macOS 13.0+ is installed."
+                self?.lastError = NSLocalizedString("Failed to create virtual display. Ensure macOS 13.0+ is installed.", comment: "")
                 self?.postErrorNotification(self?.lastError ?? "Unknown error")
             }
             return

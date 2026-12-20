@@ -99,13 +99,13 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
         guard setupMetal() else {
             print("[Renderer] Failed to set up Metal")
-            reportFailure("Metal could not be initialized.")
+            reportFailure(NSLocalizedString("The graphics system could not be started.", comment: ""))
             return
         }
 
         guard setupOutputWindow() else {
             print("[Renderer] Failed to find XReal Air display for output")
-            reportFailure("The XReal Air display was not found.")
+            reportFailure(NSLocalizedString("The glasses show no picture. Unplug them, plug them in again and try once more.", comment: ""))
             return
         }
 
@@ -118,7 +118,7 @@ final class SpatialRenderer: NSObject, ObservableObject {
                 }
             } catch {
                 print("[Renderer] Failed to start capture: \(error)")
-                reportFailure("Screen capture could not be started: \(error.localizedDescription)")
+                reportFailure(String(format: NSLocalizedString("The screen recording could not be started: %@", comment: ""), error.localizedDescription))
             }
         }
     }
@@ -354,7 +354,7 @@ extension SpatialRenderer: SCStreamDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.isRunning = false
         }
-        reportFailure("Screen capture was stopped: \(error.localizedDescription)")
+        reportFailure(String(format: NSLocalizedString("The screen recording was stopped: %@", comment: ""), error.localizedDescription))
     }
 }
 

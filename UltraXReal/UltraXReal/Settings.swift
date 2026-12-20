@@ -19,7 +19,7 @@ final class Settings: ObservableObject {
         static let spatialAsMain = "spatialAsMainDisplay"
         static let displaySize = "spatialDisplaySize"
         static let spatialResolution = "spatialResolution"
-        static let leanToZoom = "leanToZoomEnabled"
+        static let expertMode = "expertMode"
     }
 
     @Published var selectedResolution: DisplayResolution {
@@ -76,8 +76,9 @@ final class Settings: ObservableObject {
         didSet { defaults.set(spatialResolution.rawValue, forKey: Keys.spatialResolution) }
     }
 
-    @Published var leanToZoomEnabled: Bool {
-        didSet { defaults.set(leanToZoomEnabled, forKey: Keys.leanToZoom) }
+    /// Show technical settings in the menu.
+    @Published var expertMode: Bool {
+        didSet { defaults.set(expertMode, forKey: Keys.expertMode) }
     }
 
     private init() {
@@ -100,13 +101,7 @@ final class Settings: ObservableObject {
         let size = defaults.double(forKey: Keys.displaySize)
         self.spatialDisplaySize = size > 0 ? size : 1.0
         self.spatialResolution = SpatialResolution(rawValue: defaults.string(forKey: Keys.spatialResolution) ?? "") ?? .fullHD
-
-        // Default lean-to-zoom to true on first launch
-        if defaults.object(forKey: Keys.leanToZoom) == nil {
-            self.leanToZoomEnabled = true
-        } else {
-            self.leanToZoomEnabled = defaults.bool(forKey: Keys.leanToZoom)
-        }
+        self.expertMode = defaults.bool(forKey: Keys.expertMode)
     }
 
     private func updateLoginItem() {

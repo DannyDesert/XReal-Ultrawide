@@ -2,7 +2,12 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+/// Text in the system language. The English text is the key.
+private func L(_ text: String) -> String {
+    NSLocalizedString(text, comment: "")
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let displayManager = VirtualDisplayManager()
     private let settings = Settings.shared
@@ -12,6 +17,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var spatialTracker: SpatialTracker?
     private var spatialRenderer: SpatialRenderer?
     private var isSpatialActive = false
+    private var isStarting = false
     private var hotKeyHandler: EventHandlerRef?
     private var hotKeys: [EventHotKeyRef] = []
     private var displayObserver: NSObjectProtocol?
@@ -30,7 +36,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         installHotKeyHandler()
         leaveSpatialModeWhenLocked()
-        buildMenu()
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        statusItem.menu = menu
 
         // Restore previous state
         if settings.displayWasEnabled {
@@ -48,194 +58,150 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func buildMenu() {
-        let menu = NSMenu()
+    // MARK: - Menu
 
-        // --- Mode Section ---
-        let imuAvailable = XRealIMUService.isDeviceAvailable()
+    /// Rebuilt on every opening, so it always shows whether the glasses are connected.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let expert = settings.expertMode
+        let staticActive = displayManager.isActive && !isSpatialActive && !isStarting
+        let glassesConnected = isSpatialActive || XRealIMUService.isDeviceAvailable()
 
-        // Static mode toggle
-        let staticTitle = (displayManager.isActive && !isSpatialActive) ? "Disable Ultrawide" : "Enable Ultrawide (Static)"
-        let staticItem = NSMenuItem(title: staticTitle, action: #selector(toggleStaticDisplay), keyEquivalent: "e")
-        staticItem.target = self
-        if displayManager.isActive && !isSpatialActive {
-            staticItem.state = .on
-        }
-        menu.addItem(staticItem)
-
-        // Spatial mode toggle
-        let spatialTitle = isSpatialActive ? "Disable Spatial (Cmd+Shift+X)" : "Enable Spatial (Floating)"
-        let spatialItem = NSMenuItem(title: spatialTitle, action: #selector(toggleSpatialDisplay), keyEquivalent: "s")
-        spatialItem.target = self
-        if isSpatialActive {
-            spatialItem.state = .on
-        }
-        if !imuAvailable && !isSpatialActive {
-            spatialItem.isEnabled = false
-            spatialItem.toolTip = "Connect XReal Air via USB-C to enable spatial mode (IMU not detected)"
-        }
-        menu.addItem(spatialItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // --- Resolution submenu (for static mode) ---
-        let resMenu = NSMenu()
-        for resolution in DisplayResolution.allCases {
-            let item = NSMenuItem(title: resolution.label, action: #selector(changeResolution(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = resolution
-            if settings.selectedResolution == resolution {
-                item.state = .on
-            }
-            resMenu.addItem(item)
-        }
-        let resItem = NSMenuItem(title: "Resolution", action: nil, keyEquivalent: "")
-        resItem.submenu = resMenu
-        resItem.isEnabled = !isSpatialActive  // Disabled during spatial mode
-        menu.addItem(resItem)
-
-        // Mirror (static mode only)
-        let mirrorItem = NSMenuItem(title: "Mirror to XReal Air", action: #selector(mirrorToXReal), keyEquivalent: "")
-        mirrorItem.target = self
-        mirrorItem.isEnabled = displayManager.isActive && !isSpatialActive
-        menu.addItem(mirrorItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // --- Spatial Settings submenu ---
-        let spatialMenu = NSMenu()
-
-        // Recenter
-        let recenterItem = NSMenuItem(title: "Recenter (Cmd+Shift+R)", action: #selector(recenterSpatial), keyEquivalent: "")
-        recenterItem.target = self
-        recenterItem.isEnabled = isSpatialActive
-        spatialMenu.addItem(recenterItem)
-
-        spatialMenu.addItem(NSMenuItem.separator())
-
-        let mainItem = NSMenuItem(title: "Main Display in Glasses (Laptop Dark)", action: #selector(toggleSpatialAsMain), keyEquivalent: "")
-        mainItem.target = self
-        mainItem.state = settings.spatialAsMainDisplay ? .on : .off
-        spatialMenu.addItem(mainItem)
-
-        let calibrateItem = NSMenuItem(title: "Calibrate Tracking…", action: #selector(calibrateTracking), keyEquivalent: "")
-        calibrateItem.target = self
-        spatialMenu.addItem(calibrateItem)
-
-        // Display size
-        let sizeMenu = NSMenu()
-        for percent in [75, 100, 125, 150, 200] {
-            let title = percent == 100 ? "100% (fits view)" : "\(percent)%"
-            let item = NSMenuItem(title: title, action: #selector(changeDisplaySize(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = percent
-            if Int((settings.spatialDisplaySize * 100).rounded()) == percent { item.state = .on }
-            sizeMenu.addItem(item)
-        }
-        let sizeItem = NSMenuItem(title: "Display Size", action: nil, keyEquivalent: "")
-        sizeItem.submenu = sizeMenu
-        spatialMenu.addItem(sizeItem)
-
-        // Resolution of the floating display
-        let spatialResMenu = NSMenu()
-        for resolution in SpatialResolution.allCases {
-            let item = NSMenuItem(title: resolution.label, action: #selector(changeSpatialResolution(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = resolution.rawValue
-            if settings.spatialResolution == resolution { item.state = .on }
-            spatialResMenu.addItem(item)
-        }
-        let spatialResItem = NSMenuItem(title: "Display Resolution", action: nil, keyEquivalent: "")
-        spatialResItem.submenu = spatialResMenu
-        spatialMenu.addItem(spatialResItem)
-
-        // Sensitivity
-        let sensMenu = NSMenu()
-        for sens in SpatialSensitivity.allCases {
-            let item = NSMenuItem(title: sens.rawValue.capitalized, action: #selector(changeSensitivity(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = sens.rawValue
-            if settings.spatialSensitivity == sens { item.state = .on }
-            sensMenu.addItem(item)
-        }
-        let sensItem = NSMenuItem(title: "Sensitivity", action: nil, keyEquivalent: "")
-        sensItem.submenu = sensMenu
-        spatialMenu.addItem(sensItem)
-
-        let tuneItem = NSMenuItem(title: "Fine-Tune Tracking…", action: #selector(showTuningPanel), keyEquivalent: "")
-        tuneItem.target = self
-        spatialMenu.addItem(tuneItem)
-
-        // Lean-to-Zoom toggle
-        let zoomItem = NSMenuItem(title: "Lean-to-Zoom", action: #selector(toggleLeanToZoom(_:)), keyEquivalent: "")
-        zoomItem.target = self
-        zoomItem.state = settings.leanToZoomEnabled ? .on : .off
-        spatialMenu.addItem(zoomItem)
-
-        let spatialSettingsItem = NSMenuItem(title: "Spatial Settings", action: nil, keyEquivalent: "")
-        spatialSettingsItem.submenu = spatialMenu
-        menu.addItem(spatialSettingsItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // --- General Settings ---
-        let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
-        loginItem.target = self
-        loginItem.state = settings.launchAtLogin ? .on : .off
-        menu.addItem(loginItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // --- Status info ---
-        if isSpatialActive, let renderer = spatialRenderer {
-            let fpsItem = NSMenuItem(title: "Spatial: Active (\(renderer.fps) fps)", action: nil, keyEquivalent: "")
-            fpsItem.isEnabled = false
-            menu.addItem(fpsItem)
-
-            if let id = displayManager.currentDisplayID {
-                let canvasItem = NSMenuItem(title: "Canvas: \(settings.spatialResolution.rawValue) (ID: \(id))", action: nil, keyEquivalent: "")
-                canvasItem.isEnabled = false
-                menu.addItem(canvasItem)
-            }
-
-            let imuItem = NSMenuItem(title: "IMU: \(imuService?.isConnected == true ? "Connected" : "Disconnected")", action: nil, keyEquivalent: "")
-            imuItem.isEnabled = false
-            menu.addItem(imuItem)
-
-            menu.addItem(NSMenuItem.separator())
-        } else if displayManager.isActive, let id = displayManager.currentDisplayID {
-            let infoItem = NSMenuItem(title: "Display ID: \(id) — \(settings.selectedResolution.label)", action: nil, keyEquivalent: "")
-            infoItem.isEnabled = false
-            menu.addItem(infoItem)
-            menu.addItem(NSMenuItem.separator())
-        }
-
+        add(statusText(glassesConnected: glassesConnected, staticActive: staticActive), to: menu, enabled: false)
         if let error = displayManager.lastError {
-            let errorItem = NSMenuItem(title: error, action: nil, keyEquivalent: "")
-            errorItem.isEnabled = false
-            menu.addItem(errorItem)
-            menu.addItem(NSMenuItem.separator())
+            add(error, to: menu, enabled: false)
+        }
+        menu.addItem(.separator())
+
+        // --- What you need on the go ---
+        if isSpatialActive {
+            add(L("Stop Showing in Glasses"), #selector(toggleSpatialDisplay), to: menu, shortcut: "x")
+        } else {
+            add(L("Show Screen in Glasses"), #selector(toggleSpatialDisplay), to: menu,
+                enabled: glassesConnected && !isStarting)
+        }
+        add(L("Center Picture"), #selector(recenterSpatial), to: menu, enabled: isSpatialActive, shortcut: "r",
+            hint: L("Moves the picture to where you are looking"))
+        menu.addItem(.separator())
+
+        let laptop = addSubmenu(L("Laptop Screen"), to: menu)
+        for (title, hint, asMain) in [
+            (L("Dark"), L("Your desktop is only visible in the glasses"), true),
+            (L("Stays On"), L("The glasses are an additional screen"), false),
+        ] {
+            let item = add(title, #selector(changeLaptopScreen(_:)), to: laptop,
+                           checked: settings.spatialAsMainDisplay == asMain, hint: hint)
+            item.representedObject = asMain
         }
 
-        if !displayManager.isActive {
-            let imuStatus = imuAvailable ? "IMU detected" : "IMU not detected"
-            let tipItem = NSMenuItem(title: "Tip: Connect XReal Air via USB-C (\(imuStatus))", action: nil, keyEquivalent: "")
-            tipItem.isEnabled = false
-            menu.addItem(tipItem)
-            menu.addItem(NSMenuItem.separator())
+        let size = addSubmenu(L("Picture Size"), to: menu)
+        let percent = Int((settings.spatialDisplaySize * 100).rounded())
+        var sizes = [(75, L("Small"), L("Space around the picture")),
+                     (100, L("Medium"), L("Fills the view exactly")),
+                     (125, L("Large"), L("Turn your head to see the edges"))]
+        if expert {
+            sizes = [75, 100, 125, 150, 200].map { value in
+                (value, "\(value) %", sizes.first { $0.0 == value }?.2 ?? L("Turn your head to see the edges"))
+            }
+        } else if !sizes.contains(where: { $0.0 == percent }) {
+            sizes.append((percent, "\(percent) %", L("Set in expert mode")))
+        }
+        for (value, title, hint) in sizes {
+            add(title, #selector(changeDisplaySize(_:)), to: size, checked: value == percent, hint: hint).tag = value
         }
 
-        // About
-        let aboutItem = NSMenuItem(title: "About UltraXReal", action: #selector(showAbout), keyEquivalent: "")
-        aboutItem.target = self
-        menu.addItem(aboutItem)
+        let text = addSubmenu(L("Text Size"), to: menu)
+        for (resolution, title, hint) in [
+            (SpatialResolution.fullHD, L("Large"), L("Easiest to read")),
+            (.wqhd, L("Medium"), L("More room for windows")),
+            (.uhd, L("Small"), L("Most room, very small text")),
+        ] {
+            let item = add(expert ? "\(title) (\(resolution.pixels))" : title, #selector(changeSpatialResolution(_:)),
+                           to: text, enabled: !isStarting, checked: settings.spatialResolution == resolution, hint: hint)
+            item.representedObject = resolution.rawValue
+        }
+        menu.addItem(.separator())
 
-        // Quit
-        let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        // --- Expert mode ---
+        if expert {
+            addExpertItems(to: menu, staticActive: staticActive)
+        } else if staticActive {
+            // Without expert mode there still has to be a way to turn it off
+            add(L("Turn Off Ultrawide Screen"), #selector(toggleStaticDisplay), to: menu)
+        }
+        add(L("Expert Mode"), #selector(toggleExpertMode), to: menu, checked: expert,
+            hint: L("Shows technical settings"))
+        add(L("Open at Login"), #selector(toggleLaunchAtLogin), to: menu, checked: settings.launchAtLogin)
+        menu.addItem(.separator())
 
-        statusItem.menu = menu
+        add(L("About UltraXReal"), #selector(showAbout), to: menu)
+        add(L("Quit UltraXReal"), #selector(quit), to: menu)
+    }
+
+    private func statusText(glassesConnected: Bool, staticActive: Bool) -> String {
+        if isSpatialActive { return L("Your screen is in the glasses") }
+        if isStarting { return L("Starting…") }
+        if staticActive { return L("Ultrawide screen is on") }
+        return glassesConnected ? L("Glasses connected, ready") : L("Please connect your glasses")
+    }
+
+    private func addExpertItems(to menu: NSMenu, staticActive: Bool) {
+        let tracking = addSubmenu(L("Head Tracking"), to: menu)
+        add(L("Fine-Tune…"), #selector(showTuningPanel), to: tracking)
+        add(L("Calibrate Again…"), #selector(calibrateTracking), to: tracking, enabled: !isStarting)
+        let sensitivity = addSubmenu(L("Sensitivity"), to: tracking)
+        for (value, title, hint) in [
+            (SpatialSensitivity.low, L("Low"), L("The picture partly follows your head")),
+            (.medium, L("Normal"), L("The picture stays fixed in space")),
+            (.high, L("High"), L("The picture moves against your head")),
+        ] {
+            let item = add(title, #selector(changeSensitivity(_:)), to: sensitivity,
+                           checked: settings.spatialSensitivity == value, hint: hint)
+            item.representedObject = value.rawValue
+        }
+
+        let ultrawide = addSubmenu(L("Ultrawide Without Head Tracking"), to: menu)
+        add(L("Turned On"), #selector(toggleStaticDisplay), to: ultrawide, enabled: !isStarting, checked: staticActive)
+        add(L("Mirror to Glasses Again"), #selector(mirrorToXReal), to: ultrawide, enabled: staticActive)
+        ultrawide.addItem(.separator())
+        for resolution in DisplayResolution.allCases {
+            let item = add(resolution.label, #selector(changeResolution(_:)), to: ultrawide,
+                           checked: settings.selectedResolution == resolution)
+            item.representedObject = resolution
+        }
+
+        if displayManager.isActive, let id = displayManager.currentDisplayID {
+            let readings = addSubmenu(L("Readings"), to: menu)
+            if let renderer = spatialRenderer {
+                add(String(format: L("Frame rate: %d fps"), renderer.fps), to: readings, enabled: false)
+                add(String(format: L("Sensor: %@"), imuService?.isConnected == true ? L("connected") : L("not connected")),
+                    to: readings, enabled: false)
+            }
+            add(String(format: L("Display ID: %d"), Int(id)), to: readings, enabled: false)
+        }
+        menu.addItem(.separator())
+    }
+
+    @discardableResult
+    private func add(_ title: String, _ action: Selector? = nil, to menu: NSMenu, enabled: Bool = true,
+                     checked: Bool = false, shortcut: String = "", hint: String? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: shortcut)
+        if !shortcut.isEmpty { item.keyEquivalentModifierMask = [.command, .shift] }
+        item.target = self
+        item.isEnabled = enabled
+        item.state = checked ? .on : .off
+        if let hint {
+            if #available(macOS 14.4, *) { item.subtitle = hint } else { item.toolTip = hint }
+        }
+        menu.addItem(item)
+        return item
+    }
+
+    private func addSubmenu(_ title: String, to menu: NSMenu) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        add(title, to: menu).submenu = submenu
+        return submenu
     }
 
     // MARK: - Static Mode Actions
@@ -265,7 +231,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.updateIcon()
-            self?.buildMenu()
         }
     }
 
@@ -306,6 +271,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func enableSpatialMode() {
+        guard !isSpatialActive, !isStarting else { return }
+
         // Without this permission the output window would just cover the glasses in black
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
@@ -325,6 +292,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        isStarting = true
+
         // 1. Create large canvas virtual display
         let resolution = settings.spatialResolution
         displayManager.enableSpatialCanvas(width: UInt32(resolution.width), height: UInt32(resolution.height),
@@ -332,8 +301,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 2. Wait for display, then set up the spatial pipeline
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self, let virtualID = self.displayManager.currentDisplayID else {
-                print("[Spatial] Failed — virtual display not created")
+            guard let self, self.isStarting else { return }
+            guard let virtualID = self.displayManager.currentDisplayID else {
+                self.failSpatialMode(L("The virtual screen could not be created."))
                 return
             }
 
@@ -343,7 +313,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             guard let xrealID = DisplayMirrorHelper.findXRealDisplay(excludingDisplayID: virtualID) else {
-                self.failSpatialMode("The XReal Air display was not found.")
+                self.failSpatialMode(L("The glasses show no picture. Unplug them, plug them in again and try once more."))
                 return
             }
             self.applySpatialLayout(canvasID: virtualID, glassesID: xrealID)
@@ -351,7 +321,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // 3. Start IMU
             let imu = XRealIMUService()
             guard imu.start() else {
-                self.failSpatialMode("The head tracking sensor could not be opened.")
+                self.failSpatialMode(L("The head tracking sensor could not be opened. Unplug the glasses, plug them in again and try once more."))
                 return
             }
             self.imuService = imu
@@ -386,6 +356,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             renderer.start()
             self.spatialRenderer = renderer
 
+            self.isStarting = false
             self.isSpatialActive = true
             self.registerHotKeys()
             self.watchDisplays(canvasID: virtualID, glassesID: xrealID)
@@ -393,7 +364,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.settings.spatialMode = true
 
             self.updateIcon()
-            self.buildMenu()
 
             // Auto-recenter after a short delay
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -404,10 +374,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func offerCalibration(serial: String) {
         let alert = NSAlert()
-        alert.messageText = "Calibrate these glasses?"
-        alert.informativeText = "This takes about 10 seconds and keeps the display from drifting sideways. It is only needed once per pair of glasses."
-        alert.addButton(withTitle: "Calibrate")
-        alert.addButton(withTitle: "Skip")
+        alert.messageText = L("Calibrate these glasses?")
+        alert.informativeText = L("This takes about 10 seconds and keeps the picture from drifting sideways. It is only needed once per pair of glasses.")
+        alert.addButton(withTitle: L("Calibrate"))
+        alert.addButton(withTitle: L("Skip"))
         NSApp.activate(ignoringOtherApps: true)
         let calibrate = alert.runModal() == .alertFirstButtonReturn
         UserDefaults.standard.set(true, forKey: "calibrationOffered.\(serial)")
@@ -425,7 +395,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let imu = XRealIMUService()
         guard imu.start(useStoredCorrection: false) else {
-            showMessage("Calibration not possible", "The head tracking sensor could not be opened. Are the glasses connected?")
+            showMessage(L("Calibration not possible"), L("The head tracking sensor could not be opened. Are the glasses connected?"))
             return
         }
 
@@ -433,10 +403,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         progress.isIndeterminate = false
         progress.maxValue = 3
         let alert = NSAlert()
-        alert.messageText = "Lay the glasses on a table"
-        alert.informativeText = "Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 10 seconds."
+        alert.messageText = L("Lay the glasses on a table")
+        alert.informativeText = L("Keep them connected and do not touch them or the table. Calibration starts by itself and takes about 10 seconds.")
         alert.accessoryView = progress
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L("Cancel"))
 
         // A run loop timer, because the main queue may be blocked by the modal alert
         let timer = Timer(timeInterval: 0.2, repeats: true) { _ in
@@ -452,10 +422,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard done else { return }
 
         let finished = NSAlert()
-        finished.messageText = "Calibration finished"
-        finished.informativeText = "Put the glasses on before you start spatial mode."
-        finished.addButton(withTitle: "Start Spatial Mode")
-        finished.addButton(withTitle: "Later")
+        finished.messageText = L("Calibration finished")
+        finished.informativeText = L("Put the glasses on, then show your screen in them.")
+        finished.addButton(withTitle: L("Show Screen in Glasses"))
+        finished.addButton(withTitle: L("Later"))
         if finished.runModal() == .alertFirstButtonReturn, !displayManager.isActive {
             enableSpatialMode()
         }
@@ -472,7 +442,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func failSpatialMode(_ message: String) {
         disableSpatialMode()
         let alert = NSAlert()
-        alert.messageText = "Spatial mode could not be started"
+        alert.messageText = L("Your screen could not be shown in the glasses")
         alert.informativeText = message
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
@@ -480,10 +450,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showScreenRecordingAlert() {
         let alert = NSAlert()
-        alert.messageText = "Screen recording permission required"
-        alert.informativeText = "Spatial mode needs to capture the virtual display. Allow UltraXReal under Privacy & Security > Screen & System Audio Recording, then restart the app."
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = L("Please allow screen recording")
+        alert.informativeText = L("UltraXReal needs it to show your screen in the glasses. Nothing is saved or sent. Allow UltraXReal under Privacy & Security > Screen & System Audio Recording, then restart the app.")
+        alert.addButton(withTitle: L("Open System Settings"))
+        alert.addButton(withTitle: L("Cancel"))
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
@@ -570,15 +540,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         imuService = nil
 
         displayManager.disable()
+        isStarting = false
         isSpatialActive = false
         settings.displayWasEnabled = false
         settings.spatialMode = false
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             // Back to the user's own display arrangement and mirroring
-            if self?.isSpatialActive == false { CGRestorePermanentDisplayConfiguration() }
+            if self?.isSpatialActive == false, self?.isStarting == false { CGRestorePermanentDisplayConfiguration() }
             self?.updateIcon()
-            self?.buildMenu()
         }
     }
 
@@ -591,7 +561,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func changeDisplaySize(_ sender: NSMenuItem) {
         settings.spatialDisplaySize = Double(sender.tag) / 100
         applyTrackingOptions()
-        buildMenu()
     }
 
     @objc private func changeSpatialResolution(_ sender: NSMenuItem) {
@@ -599,13 +568,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               let resolution = SpatialResolution(rawValue: raw),
               resolution != settings.spatialResolution else { return }
         settings.spatialResolution = resolution
-        buildMenu()
         restartSpatialMode()
     }
 
-    @objc private func toggleSpatialAsMain() {
-        settings.spatialAsMainDisplay.toggle()
-        buildMenu()
+    @objc private func changeLaptopScreen(_ sender: NSMenuItem) {
+        guard let asMain = sender.representedObject as? Bool, asMain != settings.spatialAsMainDisplay else { return }
+        settings.spatialAsMainDisplay = asMain
         restartSpatialMode()
     }
 
@@ -624,7 +592,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               let sens = SpatialSensitivity(rawValue: raw) else { return }
         settings.spatialSensitivity = sens
         applyTrackingOptions()
-        buildMenu()
     }
 
     @objc private func showTuningPanel() {
@@ -638,16 +605,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var options = SpatialTracker.Options()
         options.sensitivity = settings.spatialSensitivity
         options.displaySize = CGFloat(settings.spatialDisplaySize)
-        options.leanToZoomEnabled = settings.leanToZoomEnabled
         options.displayLatency = settings.spatialDisplayLatency / 1000
         options.fieldOfView = settings.spatialFieldOfView
         spatialTracker?.options = options
-    }
-
-    @objc private func toggleLeanToZoom(_ sender: NSMenuItem) {
-        settings.leanToZoomEnabled.toggle()
-        applyTrackingOptions()
-        buildMenu()
     }
 
     // MARK: - Shared Actions
@@ -658,18 +618,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if displayManager.isActive && !isSpatialActive {
             displayManager.changeResolution(resolution)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.buildMenu()
-        }
     }
 
     @objc private func mirrorToXReal() {
         autoMirrorToXReal()
     }
 
-    @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {
+    @objc private func toggleLaunchAtLogin() {
         settings.launchAtLogin.toggle()
-        sender.state = settings.launchAtLogin ? .on : .off
+    }
+
+    @objc private func toggleExpertMode() {
+        settings.expertMode.toggle()
     }
 
     @objc private func showAbout() {
@@ -677,7 +637,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .applicationName: "UltraXReal",
             .applicationVersion: "2.0.0",
             .credits: NSAttributedString(
-                string: "Open-source spatial display for XReal Air glasses.\nStatic ultrawide + head-tracked floating display.\nhttps://github.com/DannyDesert/XReal-Ultrawide",
+                string: L("Open-source spatial display for XReal Air glasses.\nStatic ultrawide + head-tracked floating display.\nhttps://github.com/DannyDesert/XReal-Ultrawide"),
                 attributes: [.font: NSFont.systemFont(ofSize: 11)]
             )
         ])
@@ -786,13 +746,13 @@ final class TrackingTuningPanel: NSObject {
             slider.isContinuous = true
             slider.widthAnchor.constraint(equalToConstant: 400).isActive = true
         }
-        let latencyHint = NSTextField(wrappingLabelWithString: "Shake your head slightly. Display moves with your head: increase. Display moves against it: decrease.")
-        let fovHint = NSTextField(wrappingLabelWithString: "Turn your head slowly. Display moves with your head: decrease. Display moves against it: increase.")
+        let latencyHint = NSTextField(wrappingLabelWithString: L("Shake your head slightly. Picture moves with your head: increase. Picture moves against it: decrease."))
+        let fovHint = NSTextField(wrappingLabelWithString: L("Turn your head slowly. Picture moves with your head: decrease. Picture moves against it: increase."))
         for hint in [latencyHint, fovHint] {
             hint.textColor = .secondaryLabelColor
             hint.preferredMaxLayoutWidth = 400
         }
-        let reset = NSButton(title: "Reset", target: self, action: #selector(resetValues))
+        let reset = NSButton(title: L("Reset"), target: self, action: #selector(resetValues))
 
         let stack = NSStackView(views: [latencyLabel, latencySlider, latencyHint, fovLabel, fovSlider, fovHint, reset])
         stack.orientation = .vertical
@@ -801,7 +761,7 @@ final class TrackingTuningPanel: NSObject {
         stack.setCustomSpacing(20, after: latencyHint)
         stack.setCustomSpacing(16, after: fovHint)
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
-        panel.title = "Fine-Tune Tracking"
+        panel.title = L("Fine-Tune Head Tracking")
         panel.contentView = stack
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
@@ -819,8 +779,8 @@ final class TrackingTuningPanel: NSObject {
     private func refresh() {
         latencySlider.doubleValue = settings.spatialDisplayLatency
         fovSlider.doubleValue = settings.spatialFieldOfView
-        latencyLabel.stringValue = String(format: "Latency compensation: %.1f ms", settings.spatialDisplayLatency)
-        fovLabel.stringValue = String(format: "Field of view: %.1f°", settings.spatialFieldOfView)
+        latencyLabel.stringValue = String(format: L("Latency compensation: %.1f ms"), settings.spatialDisplayLatency)
+        fovLabel.stringValue = String(format: L("Field of view: %.1f°"), settings.spatialFieldOfView)
     }
 
     @objc private func sliderChanged() {

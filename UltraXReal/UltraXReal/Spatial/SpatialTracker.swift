@@ -5,7 +5,7 @@ import simd
 struct SpatialState {
     /// Head orientation relative to the recentered pose (x forward, y right, z down).
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-    /// Width of the display relative to the field of view, including lean-to-zoom.
+    /// Width of the display relative to the field of view.
     var displaySize: CGFloat = 1.0
     /// Diagonal field of view in degrees.
     var fieldOfView: Double = 46
@@ -45,13 +45,7 @@ enum SpatialResolution: String, CaseIterable {
     /// with twice the density: otherwise thin text flickers with every tiny head movement.
     var pixelScale: Int { self == .fullHD ? 2 : 1 }
 
-    var label: String {
-        switch self {
-        case .fullHD: return "1920x1080 (large text)"
-        case .wqhd: return "2560x1440 (medium text)"
-        case .uhd: return "3840x2160 (small text)"
-        }
-    }
+    var pixels: String { "\(width) × \(height)" }
 }
 
 /// Computes where the head will point when a frame becomes visible.
@@ -66,7 +60,6 @@ final class SpatialTracker {
         var sensitivity: SpatialSensitivity = .medium
         /// Width of the floating display relative to the field of view (1.0 fits exactly).
         var displaySize: CGFloat = 1.0
-        var leanToZoomEnabled = true
         /// Time between presenting a frame and seeing it in the glasses.
         var displayLatency: Double = 0.006
         /// Diagonal field of view of the glasses in degrees.
@@ -81,10 +74,7 @@ final class SpatialTracker {
     private let lock = NSLock()
     private var storedOptions = Options()
     private let imuService: XRealIMUService
-    private let zoomSensitivity: CGFloat = 2.0
-    private let zoomThreshold: CGFloat = 0.15  // radians of pitch before zoom kicks in
     private let maxPrediction = 0.06
-    private var smoothedZoom: CGFloat = 1.0    // render thread only
 
     init(imuService: XRealIMUService) {
         self.imuService = imuService
@@ -102,17 +92,9 @@ final class SpatialTracker {
         let horizon = time + options.displayLatency - pose.time + XRealIMUService.rateDelay
         let predicted = Self.predict(pose, seconds: min(max(horizon, 0), maxPrediction))
 
-        // Lean-to-zoom: pitch as depth proxy
-        var zoom: CGFloat = 1.0
-        if options.leanToZoomEnabled {
-            let excess = pitch(of: predicted) - zoomThreshold
-            if excess > 0 { zoom = min(1.0 + excess * zoomSensitivity, 2.5) }
-        }
-        smoothedZoom += (zoom - smoothedZoom) * 0.1
-
         return SpatialState(
             orientation: scaled(predicted, by: Float(options.sensitivity.gain)),
-            displaySize: options.displaySize * smoothedZoom,
+            displaySize: options.displaySize,
             fieldOfView: options.fieldOfView
         )
     }
@@ -130,10 +112,5 @@ final class SpatialTracker {
         let shortest = q.real < 0 ? simd_quatf(vector: -q.vector) : q
         guard gain != 1, simd_length(shortest.imag) > 1e-6 else { return shortest }
         return simd_quatf(angle: shortest.angle * gain, axis: shortest.axis)
-    }
-
-    private func pitch(of q: simd_quatf) -> CGFloat {
-        let sine = 2 * (q.real * q.imag.y - q.imag.z * q.imag.x)
-        return CGFloat(asin(min(max(sine, -1), 1)))
     }
 }
