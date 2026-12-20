@@ -107,3 +107,8 @@
 "Glasses as Second Screen" = "Brille als zweiter Bildschirm";
 "The glasses stay dark" = "Die Brille bleibt dunkel";
 "The glasses show your laptop screen" = "Die Brille zeigt deinen Laptop-Bildschirm";
+"Travel Mode" = "Unterwegs-Modus";
+"Brings the picture back in front of you in curves" = "Holt das Bild in Kurven wieder vor dich";
+"Scan-out compensation: %.1f ms" = "Ausgleich Bildaufbau: %.1f ms";
+"Turn your head quickly from side to side. Vertical edges lean while turning: change the value until they stay upright." = "Dreh den Kopf zügig hin und her. Kippen senkrechte Kanten dabei schräg: Wert ändern, bis sie gerade bleiben.";
+"Field of view: %.1f° (as the glasses report)" = "Sichtfeld: %.1f° (laut Brille)";

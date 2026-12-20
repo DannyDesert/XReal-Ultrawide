@@ -32,7 +32,10 @@ final class Settings: ObservableObject {
         static let spatialMode = "spatialModeEnabled"
         static let sensitivity = "spatialSensitivity"
         static let displayLatency = "spatialDisplayLatency"
-        static let fieldOfView = "spatialFieldOfView"
+        static let fieldOfView = "spatialFieldOfViewOverride"
+        static let oldFieldOfView = "spatialFieldOfView"
+        static let scanOutTime = "spatialScanOutTime"
+        static let travelMode = "travelMode"
         static let spatialAsMain = "spatialAsMainDisplay"  // before view modes
         static let glassesMode = "glassesMode"
         static let displaySize = "spatialDisplaySize"
@@ -69,16 +72,29 @@ final class Settings: ObservableObject {
     }
 
     static let defaultDisplayLatency = 6.0
-    static let defaultFieldOfView = 46.0
+    static let defaultScanOutTime = 8.0
 
     /// Milliseconds between presenting a frame and seeing it in the glasses.
     @Published var spatialDisplayLatency: Double {
         didSet { defaults.set(spatialDisplayLatency, forKey: Keys.displayLatency) }
     }
 
-    /// Diagonal field of view of the glasses in degrees.
-    @Published var spatialFieldOfView: Double {
-        didSet { defaults.set(spatialFieldOfView, forKey: Keys.fieldOfView) }
+    /// Diagonal field of view in degrees chosen by the user; nil = as the glasses report.
+    @Published var spatialFieldOfView: Double? {
+        didSet {
+            if let value = spatialFieldOfView { defaults.set(value, forKey: Keys.fieldOfView) }
+            else { defaults.removeObject(forKey: Keys.fieldOfView) }
+        }
+    }
+
+    /// Milliseconds from the top to the bottom row of the glasses' display.
+    @Published var spatialScanOutTime: Double {
+        didSet { defaults.set(spatialScanOutTime, forKey: Keys.scanOutTime) }
+    }
+
+    /// Bring the picture back in front when a train or car turns.
+    @Published var travelMode: Bool {
+        didSet { defaults.set(travelMode, forKey: Keys.travelMode) }
     }
 
     /// The mode used when the glasses are turned on; never `.laptopOnly`.
@@ -117,7 +133,11 @@ final class Settings: ObservableObject {
         self.spatialSensitivity = SpatialSensitivity(rawValue: sensRaw) ?? .medium
 
         self.spatialDisplayLatency = defaults.object(forKey: Keys.displayLatency) as? Double ?? Self.defaultDisplayLatency
-        self.spatialFieldOfView = defaults.object(forKey: Keys.fieldOfView) as? Double ?? Self.defaultFieldOfView
+        // Earlier versions guessed the field of view; the glasses now report it themselves
+        defaults.removeObject(forKey: Keys.oldFieldOfView)
+        self.spatialFieldOfView = defaults.object(forKey: Keys.fieldOfView) as? Double
+        self.spatialScanOutTime = defaults.object(forKey: Keys.scanOutTime) as? Double ?? Self.defaultScanOutTime
+        self.travelMode = defaults.bool(forKey: Keys.travelMode)
 
         let oldDefault: ViewMode = defaults.object(forKey: Keys.spatialAsMain) == nil
             || defaults.bool(forKey: Keys.spatialAsMain) ? .glassesOnly : .extended

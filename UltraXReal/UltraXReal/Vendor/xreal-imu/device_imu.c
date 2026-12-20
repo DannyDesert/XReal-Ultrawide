@@ -390,6 +390,8 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 			{
 				device_imu_error("No accelerometer bias in calibration data");
 			}
+			// The display data in it is read by the app
+			device->calibration_json = strdup(json);
 		}
 		else
 		{
@@ -419,6 +421,8 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 			// Low, because the gyroscope bias is calibrated: a higher gain turns head
 			// accelerations into visible wobble of pitch and roll
 			.gain = 0.1f,
+			// Recovers the orientation after the sensor was overdriven by a jolt
+			.gyroscopeRange = 2000.0f,
 			.accelerationRejection = 10.0f,
 			.magneticRejection = 20.0f,
 			.recoveryTriggerPeriod = 5 * SAMPLE_RATE, /* 5 seconds */
@@ -932,6 +936,14 @@ device_imu_error_type device_imu_calibrate(device_imu_type *device, uint32_t ite
 #define STILL_MAX_BIAS 0.75f      // deg/s
 #define LEARN_WEIGHT 0.05f        // per still window: half of an error is gone after 14 s
 #define LEARN_MAX_STEP 0.003f     // deg/s per still window
+#define REFERENCE_TEMPERATURE 30.0f  // °C, at which gyro_correction applies
+
+// Bias expected at the given temperature
+static float expected_bias(const device_imu_type *device, int axis, float temperature)
+{
+	return device->gyro_correction[axis]
+		+ device->gyro_temperature_slope[axis] * (temperature - REFERENCE_TEMPERATURE);
+}
 
 // Learns the remaining gyroscope bias, but only while the glasses lie still on a surface.
 // Adapting it while they are worn mistakes slow head movements for bias and causes drift.
@@ -945,6 +957,7 @@ static void update_gyro_correction(device_imu_type *device, const FusionVector *
 		device->still_sum[i] += value;
 		device->still_square_sum[i] += value * value;
 	}
+	device->still_temperature_sum += device->temperature;
 	if (++device->still_samples < STILL_WINDOW)
 	{
 		return;
@@ -963,6 +976,8 @@ static void update_gyro_correction(device_imu_type *device, const FusionVector *
 		device->still_sum[i] = 0.0;
 		device->still_square_sum[i] = 0.0;
 	}
+	const float temperature = (float)(device->still_temperature_sum / STILL_WINDOW);
+	device->still_temperature_sum = 0.0;
 	device->still_samples = 0;
 	device->still_windows = still ? device->still_windows + 1 : 0;
 
@@ -971,10 +986,12 @@ static void update_gyro_correction(device_imu_type *device, const FusionVector *
 	{
 		for (int i = 0; i < 3; i++)
 		{
-			const float step = (mean[i] - device->gyro_correction[i]) * LEARN_WEIGHT;
-			device->gyro_correction[i] = first ? mean[i]
-				: device->gyro_correction[i] + fmaxf(-LEARN_MAX_STEP, fminf(LEARN_MAX_STEP, step));
+			const float error = mean[i] - expected_bias(device, i, temperature);
+			device->gyro_correction[i] += first ? error
+				: fmaxf(-LEARN_MAX_STEP, fminf(LEARN_MAX_STEP, error * LEARN_WEIGHT));
+			device->still_last_mean[i] = mean[i];
 		}
+		device->still_last_temperature = temperature;
 		device->gyro_correction_updates++;
 	}
 }
@@ -1061,7 +1078,7 @@ device_imu_error_type device_imu_read(device_imu_type *device, int timeout)
 	update_gyro_correction(device, &gyroscope);
 	for (int i = 0; i < 3; i++)
 	{
-		gyroscope.array[i] -= device->gyro_correction[i];
+		gyroscope.array[i] -= expected_bias(device, i, device->temperature);
 		device->rotation_rate[i] = gyroscope.array[i];
 	}
 
@@ -1171,6 +1188,11 @@ device_imu_error_type device_imu_close(device_imu_type *device)
 	if (device->serial_number)
 	{
 		free(device->serial_number);
+	}
+
+	if (device->calibration_json)
+	{
+		free(device->calibration_json);
 	}
 
 	if (device->handle)

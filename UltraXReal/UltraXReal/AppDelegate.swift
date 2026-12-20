@@ -124,6 +124,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(L("Center Picture"), #selector(recenterSpatial), to: menu, enabled: isSpatialActive, shortcut: "r",
             hint: L("Moves the picture to where you are looking"))
+        add(L("Travel Mode"), #selector(toggleTravelMode), to: menu, checked: settings.travelMode,
+            hint: L("Brings the picture back in front of you in curves"))
         menu.addItem(.separator())
 
         let size = addSubmenu(L("Picture Size"), to: menu)
@@ -781,7 +783,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showTuningPanel() {
         if tuningPanel == nil {
-            tuningPanel = TrackingTuningPanel(settings: settings) { [weak self] in self?.applyTrackingOptions() }
+            tuningPanel = TrackingTuningPanel(settings: settings,
+                                              glassesFieldOfView: { [weak self] in self?.imuService?.optics.diagonal }) { [weak self] in
+                self?.applyTrackingOptions()
+            }
         }
         tuningPanel?.show()
     }
@@ -792,6 +797,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         options.displaySize = CGFloat(settings.spatialDisplaySize)
         options.displayLatency = settings.spatialDisplayLatency / 1000
         options.fieldOfView = settings.spatialFieldOfView
+        options.scanOutTime = settings.spatialScanOutTime / 1000
+        options.travelMode = settings.travelMode
         spatialTracker?.options = options
     }
 
@@ -811,6 +818,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleLaunchAtLogin() {
         settings.launchAtLogin.toggle()
+    }
+
+    @objc private func toggleTravelMode() {
+        settings.travelMode.toggle()
+        applyTrackingOptions()
     }
 
     @objc private func toggleExpertMode() {
@@ -910,17 +922,23 @@ final class TrackingTuningPanel: NSObject {
     private let panel: NSPanel
     private let latencySlider = NSSlider(value: 0, minValue: -10, maxValue: 30, target: nil, action: nil)
     private let fovSlider = NSSlider(value: 0, minValue: 40, maxValue: 54, target: nil, action: nil)
+    private let scanSlider = NSSlider(value: 0, minValue: -10, maxValue: 20, target: nil, action: nil)
+    private let scanLabel = NSTextField(labelWithString: "")
     private let latencyLabel = NSTextField(labelWithString: "")
     private let fovLabel = NSTextField(labelWithString: "")
 
-    init(settings: Settings, onChange: @escaping () -> Void) {
+    /// Field of view the connected glasses report, nil while none are running.
+    private let glassesFieldOfView: () -> Double?
+
+    init(settings: Settings, glassesFieldOfView: @escaping () -> Double?, onChange: @escaping () -> Void) {
         self.settings = settings
+        self.glassesFieldOfView = glassesFieldOfView
         self.onChange = onChange
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 270),
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 390),
                         styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
         super.init()
 
-        for slider in [latencySlider, fovSlider] {
+        for slider in [latencySlider, fovSlider, scanSlider] {
             slider.target = self
             slider.action = #selector(sliderChanged)
             slider.isContinuous = true
@@ -928,18 +946,21 @@ final class TrackingTuningPanel: NSObject {
         }
         let latencyHint = NSTextField(wrappingLabelWithString: L("Shake your head slightly. Picture moves with your head: increase. Picture moves against it: decrease."))
         let fovHint = NSTextField(wrappingLabelWithString: L("Turn your head slowly. Picture moves with your head: decrease. Picture moves against it: increase."))
-        for hint in [latencyHint, fovHint] {
+        let scanHint = NSTextField(wrappingLabelWithString: L("Turn your head quickly from side to side. Vertical edges lean while turning: change the value until they stay upright."))
+        for hint in [latencyHint, fovHint, scanHint] {
             hint.textColor = .secondaryLabelColor
             hint.preferredMaxLayoutWidth = 400
         }
         let reset = NSButton(title: L("Reset"), target: self, action: #selector(resetValues))
 
-        let stack = NSStackView(views: [latencyLabel, latencySlider, latencyHint, fovLabel, fovSlider, fovHint, reset])
+        let stack = NSStackView(views: [latencyLabel, latencySlider, latencyHint, fovLabel, fovSlider, fovHint,
+                                        scanLabel, scanSlider, scanHint, reset])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
         stack.setCustomSpacing(20, after: latencyHint)
-        stack.setCustomSpacing(16, after: fovHint)
+        stack.setCustomSpacing(20, after: fovHint)
+        stack.setCustomSpacing(16, after: scanHint)
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
         panel.title = L("Fine-Tune Head Tracking")
         panel.contentView = stack
@@ -958,21 +979,29 @@ final class TrackingTuningPanel: NSObject {
 
     private func refresh() {
         latencySlider.doubleValue = settings.spatialDisplayLatency
-        fovSlider.doubleValue = settings.spatialFieldOfView
+        let automatic = glassesFieldOfView() ?? GlassesOptics.standard.diagonal
+        fovSlider.doubleValue = settings.spatialFieldOfView ?? automatic
+        scanSlider.doubleValue = settings.spatialScanOutTime
+        scanLabel.stringValue = String(format: L("Scan-out compensation: %.1f ms"), settings.spatialScanOutTime)
         latencyLabel.stringValue = String(format: L("Latency compensation: %.1f ms"), settings.spatialDisplayLatency)
-        fovLabel.stringValue = String(format: L("Field of view: %.1f°"), settings.spatialFieldOfView)
+        fovLabel.stringValue = settings.spatialFieldOfView.map { String(format: L("Field of view: %.1f°"), $0) }
+            ?? String(format: L("Field of view: %.1f° (as the glasses report)"), automatic)
     }
 
     @objc private func sliderChanged() {
         settings.spatialDisplayLatency = (latencySlider.doubleValue * 2).rounded() / 2
-        settings.spatialFieldOfView = (fovSlider.doubleValue * 10).rounded() / 10
+        if (fovSlider.doubleValue - (settings.spatialFieldOfView ?? glassesFieldOfView() ?? GlassesOptics.standard.diagonal)).magnitude >= 0.05 {
+            settings.spatialFieldOfView = (fovSlider.doubleValue * 10).rounded() / 10
+        }
+        settings.spatialScanOutTime = (scanSlider.doubleValue * 2).rounded() / 2
         refresh()
         onChange()
     }
 
     @objc private func resetValues() {
         settings.spatialDisplayLatency = Settings.defaultDisplayLatency
-        settings.spatialFieldOfView = Settings.defaultFieldOfView
+        settings.spatialFieldOfView = nil
+        settings.spatialScanOutTime = Settings.defaultScanOutTime
         refresh()
         onChange()
     }

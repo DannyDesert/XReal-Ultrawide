@@ -163,6 +163,17 @@ extern "C"
 		float gyro_correction[3];
 		uint32_t gyro_correction_updates;
 
+		// Change of the bias with temperature (deg/s per °C); gyro_correction applies at
+		// 30 °C. May be set at any time from the reading thread.
+		float gyro_temperature_slope[3];
+
+		// Factory calibration as read from the glasses (JSON), or NULL
+		char *calibration_json;
+
+		// Mean rate and temperature of the latest still window that was learned from
+		float still_last_mean[3];
+		float still_last_temperature;
+
 		// Latest corrected rotation rate (deg/s; same axes as the orientation)
 		float rotation_rate[3];
 
@@ -172,6 +183,7 @@ extern "C"
 		float still_previous[3];
 		uint32_t still_samples;
 		uint32_t still_windows;
+		double still_temperature_sum;
 	};
 
 	typedef struct device_imu_t device_imu_type;

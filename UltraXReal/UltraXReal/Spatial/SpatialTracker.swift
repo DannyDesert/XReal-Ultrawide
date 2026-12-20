@@ -7,8 +7,12 @@ struct SpatialState {
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     /// Width of the display relative to the field of view.
     var displaySize: CGFloat = 1.0
-    /// Diagonal field of view in degrees.
-    var fieldOfView: Double = 46
+    /// Diagonal field of view in degrees chosen by the user; nil = as the glasses report.
+    var fieldOfView: Double?
+    /// Rotation during the scan-out from the middle to the bottom row, in radians in the head
+    /// frame. The glasses show the rows one after the other, so each row is drawn for the
+    /// head pose at its own moment.
+    var scanRotation = SIMD3<Float>.zero
 }
 
 /// Sensitivity presets for head tracking.
@@ -62,8 +66,13 @@ final class SpatialTracker {
         var displaySize: CGFloat = 1.0
         /// Time between presenting a frame and seeing it in the glasses.
         var displayLatency: Double = 0.006
-        /// Diagonal field of view of the glasses in degrees.
-        var fieldOfView: Double = 46
+        /// Diagonal field of view of the glasses in degrees; nil = as the glasses report.
+        var fieldOfView: Double?
+        /// Time from the top to the bottom row of the glasses' display.
+        var scanOutTime: Double = 0.008
+        /// Bring the display back in front of the user when it stays far off to the side,
+        /// e.g. when a train turns.
+        var travelMode = false
     }
 
     var options: Options {
@@ -74,7 +83,15 @@ final class SpatialTracker {
     private let lock = NSLock()
     private var storedOptions = Options()
     private let imuService: XRealIMUService
+    /// Lens data of the connected glasses.
+    var optics: GlassesOptics { imuService.optics }
+
     private let maxPrediction = 0.06
+
+    // Travel mode, render thread only
+    private var lastFrame: CFTimeInterval = 0
+    private var offCenterTime = 0.0
+    private var following = false
 
     init(imuService: XRealIMUService) {
         self.imuService = imuService
@@ -88,23 +105,53 @@ final class SpatialTracker {
     /// View state for a frame that is presented at `time` (host time).
     func state(presentedAt time: CFTimeInterval) -> SpatialState {
         let options = self.options
+        followHead(enabled: options.travelMode, at: time)
         let pose = imuService.relativePose
-        let horizon = time + options.displayLatency - pose.time + XRealIMUService.rateDelay
+        let horizon = time + options.displayLatency - pose.time
         let predicted = Self.predict(pose, seconds: min(max(horizon, 0), maxPrediction))
+        let gain = Float(options.sensitivity.gain)
 
         return SpatialState(
-            orientation: scaled(predicted, by: Float(options.sensitivity.gain)),
+            orientation: scaled(predicted, by: gain),
             displaySize: options.displaySize,
-            fieldOfView: options.fieldOfView
+            fieldOfView: options.fieldOfView,
+            scanRotation: pose.rate * (.pi / 180) * gain * Float(options.scanOutTime / 2)
         )
     }
 
-    /// Continue the current rotation for a short time.
+    /// Continue the current rotation for a short time. The acceleration only counts in fast
+    /// movements: near rest it would mostly add noise.
     static func predict(_ pose: HeadPose, seconds: Double) -> simd_quatf {
-        let rotation = pose.rate * Float(seconds * .pi / 180)
+        let h = Float(seconds)
+        let speed = simd_length(pose.rate)
+        let weight = min(max((speed - 20) / 40, 0), 1)
+        let rotation = (pose.rate * h + pose.acceleration * (0.5 * h * h * weight)) * (.pi / 180)
         let angle = simd_length(rotation)
         guard angle > 1e-7 else { return pose.orientation }
         return (pose.orientation * simd_quatf(angle: angle, axis: rotation / angle)).normalized
+    }
+
+    /// Travel mode: when the head stays turned far away, for example because a train takes a
+    /// curve, the center slowly follows until the display is in front again.
+    private func followHead(enabled: Bool, at time: CFTimeInterval) {
+        let step = lastFrame > 0 ? min(max(time - lastFrame, 0), 0.1) : 0
+        lastFrame = time
+        guard enabled, let offset = imuService.headingOffset else {
+            offCenterTime = 0
+            following = false
+            return
+        }
+        let distance = abs(offset)
+        offCenterTime = distance > 20 ? offCenterTime + step : 0
+        if distance > 40 || offCenterTime > 2 { following = true }
+        if following {
+            if distance < 3 {
+                following = false
+            } else {
+                // Exponential: 99 % of the way in about 1.5 seconds
+                imuService.turnCenter(by: offset * Float(1 - exp(-step / 0.33)))
+            }
+        }
     }
 
     /// Scale the rotation angle; 1.0 leaves the rotation unchanged.

@@ -3,8 +3,11 @@ using namespace metal;
 
 struct SpatialUniforms {
     float3x3 headRotation;     // head frame -> reference frame
-    float2 tanHalfFOV;         // half extent of the view at distance 1
     float2 displayHalfExtent;  // half extent of the display at distance 1
+    float2 viewOrigin;         // view direction (tangents) at the top left pixel
+    float2 viewSpan;           // change of it to the bottom right pixel
+    float3 scanRotation;       // head rotation from the middle to the bottom row
+    float offsetScale;         // scale of the lens offsets
 };
 
 struct VertexOut {
@@ -58,12 +61,27 @@ static float3 sampleSharp(texture2d<float> tex, sampler s, float2 uv) {
 fragment float4 spatialFragment(
     VertexOut in [[stage_in]],
     texture2d<float> canvasTexture [[texture(0)]],
+    texture2d<float> lensOffsets [[texture(1)]],
     constant SpatialUniforms &uniforms [[buffer(0)]]
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
 
-    float2 view = (in.texCoord * 2.0 - 1.0) * uniforms.tanHalfFOV;
-    float3 ray = uniforms.headRotation * float3(1.0, view.x, view.y);
+    // Direction in which the glasses show this pixel: their measured pinhole model plus the
+    // lens offsets, whose grid points lie exactly on the display corners and edges.
+    // Interpolated here, since not every GPU filters 32-bit textures.
+    float2 last = float2(lensOffsets.get_width(), lensOffsets.get_height()) - 1.0;
+    float2 g = saturate(in.texCoord) * last;
+    float2 cell = min(floor(g), last - 1.0);
+    float2 f = g - cell;
+    uint2 i = uint2(cell);
+    float2 offset = mix(mix(lensOffsets.read(i).xy, lensOffsets.read(i + uint2(1, 0)).xy, f.x),
+                        mix(lensOffsets.read(i + uint2(0, 1)).xy, lensOffsets.read(i + uint2(1, 1)).xy, f.x), f.y);
+    float2 view = uniforms.viewOrigin + in.texCoord * uniforms.viewSpan + offset * uniforms.offsetScale;
+    // Each row appears a little later than the one above it: turn the ray by the head
+    // rotation until then (small angle, so a cross product is enough)
+    float3 local = float3(1.0, view.x, view.y);
+    local += cross(uniforms.scanRotation * (in.texCoord.y * 2.0 - 1.0), local);
+    float3 ray = uniforms.headRotation * local;
     float2 hit = ray.yz / max(ray.x, 1e-4);
     float2 uv = hit / uniforms.displayHalfExtent * 0.5 + 0.5;
     float2 dx = dfdx(uv);

@@ -10,8 +10,11 @@ import simd
 /// Data passed to the Metal fragment shader (layout must match SpatialShaders.metal).
 struct SpatialUniforms {
     var headRotation: simd_float3x3     // head frame → reference frame
-    var tanHalfFOV: SIMD2<Float>        // half extent of the view at distance 1
     var displayHalfExtent: SIMD2<Float> // half extent of the display at distance 1
+    var viewOrigin: SIMD2<Float>        // view direction (tangents) at the top left pixel
+    var viewSpan: SIMD2<Float>          // change of it to the bottom right pixel
+    var scanRotation: SIMD3<Float>      // head rotation from the middle to the bottom row
+    var offsetScale: Float              // scale of the lens offsets (texture 1)
 }
 
 /// Captures the canvas or the laptop display via ScreenCaptureKit, applies head-tracking
@@ -71,11 +74,9 @@ final class SpatialRenderer: NSObject, ObservableObject {
     let canvasWidth: Int
     let canvasHeight: Int
 
-    /// Half extent of the 16:9 view at distance 1 for a diagonal field of view in degrees.
-    private static func tanHalfFOV(diagonal: Double) -> SIMD2<Float> {
-        let half = Float(tan(diagonal / 2 * .pi / 180))
-        return SIMD2(16, 9) * half / Float(337).squareRoot()
-    }
+    // Lens data of the glasses and the texture made from its offsets
+    private var optics = GlassesOptics.standard
+    private var offsetTexture: MTLTexture?
 
     init(sourceDisplayID: CGDirectDisplayID,
          spatialTracker: SpatialTracker,
@@ -190,6 +191,19 @@ final class SpatialRenderer: NSObject, ObservableObject {
             print("[Renderer] Failed to create pipeline state: \(error)")
             return false
         }
+
+        // Lens offsets as a small texture
+        optics = spatialTracker.optics
+        let grid = optics.gridSize
+        let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg32Float, width: grid.columns, height: grid.rows, mipmapped: false)
+        textureDescriptor.usage = .shaderRead
+        guard let offsets = device.makeTexture(descriptor: textureDescriptor) else { return false }
+        optics.offsets.withUnsafeBytes {
+            offsets.replace(region: MTLRegionMake2D(0, 0, grid.columns, grid.rows), mipmapLevel: 0,
+                            withBytes: $0.baseAddress!, bytesPerRow: grid.columns * MemoryLayout<SIMD2<Float>>.stride)
+        }
+        offsetTexture = offsets
 
         return true
     }
@@ -412,12 +426,19 @@ extension SpatialRenderer {
         // Take the head pose as late as possible
         let state = spatialTracker.state(presentedAt: announced + delay)
         let poseTime = CACurrentMediaTime()
-        let tanHalfFOV = Self.tanHalfFOV(diagonal: state.fieldOfView)
+        // A field of view chosen by the user scales the whole view
+        let scale = state.fieldOfView.map {
+            Float(tan($0 / 2 * .pi / 180) / tan(optics.diagonal / 2 * .pi / 180))
+        } ?? 1
         var uniforms = SpatialUniforms(
             headRotation: simd_float3x3(state.orientation),
-            tanHalfFOV: tanHalfFOV,
             // The display keeps the aspect ratio of what is captured
-            displayHalfExtent: SIMD2(1, Float(canvasHeight) / Float(canvasWidth)) * tanHalfFOV.x * Float(state.displaySize)
+            displayHalfExtent: SIMD2(1, Float(canvasHeight) / Float(canvasWidth))
+                * (optics.span.x / 2 * scale * Float(state.displaySize)),
+            viewOrigin: optics.origin * scale,
+            viewSpan: optics.span * scale,
+            scanRotation: state.scanRotation,
+            offsetScale: scale
         )
 
         // Render
@@ -432,6 +453,7 @@ extension SpatialRenderer {
 
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentTexture(texture, index: 0)
+        encoder.setFragmentTexture(offsetTexture, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SpatialUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
