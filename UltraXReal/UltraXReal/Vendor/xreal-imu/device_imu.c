@@ -416,7 +416,9 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 
 	const FusionAhrsSettings settings = {
 			.convention = FusionConventionNed,
-			.gain = 0.5f,
+			// Low, because the gyroscope bias is calibrated: a higher gain turns head
+			// accelerations into visible wobble of pitch and roll
+			.gain = 0.1f,
 			.accelerationRejection = 10.0f,
 			.magneticRejection = 20.0f,
 			.recoveryTriggerPeriod = 5 * SAMPLE_RATE, /* 5 seconds */
@@ -1053,6 +1055,7 @@ device_imu_error_type device_imu_read(device_imu_type *device, int timeout)
 	for (int i = 0; i < 3; i++)
 	{
 		gyroscope.array[i] -= device->gyro_correction[i];
+		device->rotation_rate[i] = gyroscope.array[i];
 	}
 
 #ifndef NDEBUG

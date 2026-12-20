@@ -163,6 +163,9 @@ extern "C"
 		float gyro_correction[3];
 		uint32_t gyro_correction_updates;
 
+		// Latest corrected rotation rate (deg/s; same axes as the orientation)
+		float rotation_rate[3];
+
 		// State of the stillness detection
 		double still_sum[3];
 		double still_square_sum[3];

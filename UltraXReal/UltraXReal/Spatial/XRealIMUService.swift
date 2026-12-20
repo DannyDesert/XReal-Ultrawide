@@ -1,23 +1,30 @@
 import Foundation
 import Combine
+import QuartzCore
 import simd
 
-/// Wraps the xrealair-sdk-macos C driver to publish IMU orientation data.
+/// Head pose at one moment.
+struct HeadPose {
+    var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    var rate = SIMD3<Float>.zero  // smoothed rotation rate, degrees per second
+    var time: CFTimeInterval = 0  // host time of arrival
+}
+
+/// Wraps the xrealair-sdk-macos C driver and provides the latest head pose.
 ///
-/// Reads gyroscope + accelerometer from XReal Air glasses over USB HID,
-/// runs Madgwick sensor fusion, and publishes quaternion orientation at ~60Hz.
+/// Reads gyroscope + accelerometer from XReal Air glasses over USB HID at 1000 Hz on its
+/// own thread. The renderer picks up the pose directly, without a detour via the main thread.
 final class XRealIMUService: ObservableObject {
 
     @Published private(set) var isConnected = false
-    @Published private(set) var orientation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-
-    let orientationSubject = PassthroughSubject<simd_quatf, Never>()
 
     private var device: UnsafeMutablePointer<device_imu_type>?
     private var readQueue: DispatchQueue?
     private var isRunning = false
-    private var referenceQuat: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-    private var hasReference = false
+
+    private let poseLock = NSLock()
+    private var latestPose = HeadPose()
+    private var reference = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
 
     // Store a reference to self for the C callback context
     private var callbackContext: UnsafeMutableRawPointer?
@@ -145,21 +152,28 @@ final class XRealIMUService: ObservableObject {
     /// Capture current orientation as the "zero" reference point.
     /// All subsequent orientations will be relative to this.
     func recenter() {
-        referenceQuat = orientation
-        hasReference = true
+        poseLock.lock()
+        reference = latestPose.orientation
+        poseLock.unlock()
     }
 
-    /// Orientation relative to the reference (identity if not recentered).
-    var relativeOrientation: simd_quatf {
-        if hasReference {
-            return referenceQuat.inverse * orientation
-        }
-        return orientation
+    /// Latest head pose relative to the reference. Can be called from any thread.
+    var relativePose: HeadPose {
+        poseLock.lock()
+        defer { poseLock.unlock() }
+        var pose = latestPose
+        pose.orientation = reference.inverse * pose.orientation
+        return pose
     }
 
     // MARK: - Private
 
+    /// Low-pass for the rotation rate (25 Hz at 1000 samples/s) and the delay it causes.
+    private static let rateSmoothing: Float = 0.136
+    static let rateDelay = 0.0064
+
     private func readLoop() {
+        var rate = SIMD3<Float>.zero
         var knownUpdates = device?.pointee.gyro_correction_updates ?? 0
         while isRunning, let dev = device {
             let err = device_imu_read(dev, 16) // 16ms timeout ≈ 60Hz
@@ -185,12 +199,12 @@ final class XRealIMUService: ObservableObject {
 
             if err == DEVICE_IMU_ERROR_NO_ERROR, let ahrs = dev.pointee.ahrs {
                 let q = device_imu_get_orientation(ahrs)
-                let quat = simd_quatf(ix: q.x, iy: q.y, iz: q.z, r: q.w)
-
-                DispatchQueue.main.async { [weak self] in
-                    self?.orientation = quat
-                }
-                orientationSubject.send(quat)
+                let r = dev.pointee.rotation_rate
+                rate += (SIMD3(r.0, r.1, r.2) - rate) * Self.rateSmoothing
+                poseLock.lock()
+                latestPose = HeadPose(orientation: simd_quatf(ix: q.x, iy: q.y, iz: q.z, r: q.w),
+                                      rate: rate, time: CACurrentMediaTime())
+                poseLock.unlock()
             }
         }
     }

@@ -1,6 +1,6 @@
 import AppKit
 import Metal
-import MetalKit
+import QuartzCore
 import CoreMedia
 import CoreVideo
 import ScreenCaptureKit
@@ -43,7 +43,17 @@ final class SpatialRenderer: NSObject, ObservableObject {
     private var outputWindow: NSWindow?
     private var outputDisplayID: CGDirectDisplayID?
     private var cursorWasOnCanvas = false
-    private var metalView: MTKView!
+    private var vsyncLink: VsyncLink?
+    private var cursorTimer: Timer?
+
+    /// How much later than announced frames really appear (measured).
+    private let timingLock = NSLock()
+    private var presentationDelay = 0.0
+    private var latencies: [Double] = []
+    private var droppedFrames = 0
+    private var maxGPUTime = 0.0
+    private var lastTimingLog = CACurrentMediaTime()
+    private let debugLog = UserDefaults.standard.bool(forKey: "spatialDebugLog")
 
     // Screen capture
     private var stream: SCStream?
@@ -61,11 +71,11 @@ final class SpatialRenderer: NSObject, ObservableObject {
     let canvasWidth: Int
     let canvasHeight: Int
 
-    /// Field of view of the glasses: 46° diagonal at 16:9, i.e. 40.6° horizontally.
-    private let tanHalfFOV: SIMD2<Float> = {
-        let x = tan(Float(40.6 / 2) * .pi / 180)
-        return SIMD2(x, x * 9 / 16)
-    }()
+    /// Half extent of the 16:9 view at distance 1 for a diagonal field of view in degrees.
+    private static func tanHalfFOV(diagonal: Double) -> SIMD2<Float> {
+        let half = Float(tan(diagonal / 2 * .pi / 180))
+        return SIMD2(16, 9) * half / Float(337).squareRoot()
+    }
 
     init(virtualDisplayID: CGDirectDisplayID,
          spatialTracker: SpatialTracker,
@@ -132,10 +142,12 @@ final class SpatialRenderer: NSObject, ObservableObject {
         stream?.stopCapture { _ in }
         stream = nil
 
-        metalView?.isPaused = true
+        cursorTimer?.invalidate()
+        cursorTimer = nil
+        vsyncLink?.stop()
+        vsyncLink = nil
         outputWindow?.orderOut(nil)
         outputWindow = nil
-        metalView = nil
 
         frameLock.lock()
         currentPixelBuffer = nil
@@ -192,15 +204,6 @@ final class SpatialRenderer: NSObject, ObservableObject {
 
         outputDisplayID = xrealScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
 
-        metalView = MTKView(frame: CGRect(origin: .zero, size: xrealScreen.frame.size),
-                            device: metalDevice)
-        metalView.delegate = self
-        metalView.framebufferOnly = true
-        metalView.preferredFramesPerSecond = max(60, xrealScreen.maximumFramesPerSecond)
-        metalView.colorPixelFormat = .bgra8Unorm_srgb
-        metalView.isPaused = false
-        metalView.enableSetNeedsDisplay = false
-
         outputWindow = NSWindow(
             contentRect: xrealScreen.frame,
             styleMask: [.borderless],
@@ -213,9 +216,18 @@ final class SpatialRenderer: NSObject, ObservableObject {
         outputWindow?.level = .screenSaver
         outputWindow?.isOpaque = true
         outputWindow?.backgroundColor = .black
-        outputWindow?.contentView = metalView
+        guard let view = makeRenderView(for: xrealScreen) else {
+            print("[Renderer] No display link for the glasses")
+            outputWindow = nil
+            return false
+        }
+        outputWindow?.contentView = view
         outputWindow?.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         outputWindow?.makeKeyAndOrderFront(nil)
+
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.keepCursorOffGlasses() }
+        RunLoop.main.add(timer, forMode: .common)
+        cursorTimer = timer
 
         // Follow the glasses when the display arrangement changes
         screenObserver = NotificationCenter.default.addObserver(
@@ -231,6 +243,32 @@ final class SpatialRenderer: NSObject, ObservableObject {
         }
 
         return true
+    }
+
+    private func makeRenderView(for screen: NSScreen) -> NSView? {
+        guard let displayID = outputDisplayID else { return nil }
+        let scale = screen.backingScaleFactor
+        let layer = CAMetalLayer()
+        layer.device = metalDevice
+        layer.pixelFormat = .bgra8Unorm_srgb
+        layer.framebufferOnly = true
+        layer.isOpaque = true
+        layer.contentsScale = scale
+        layer.drawableSize = CGSize(width: screen.frame.width * scale, height: screen.frame.height * scale)
+        // Two buffers keep the queue short. Frames stay synchronized with the display:
+        // without that, moving the head tears the picture into shifted bands.
+        layer.maximumDrawableCount = 2
+
+        let view = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
+        view.layer = layer
+        view.wantsLayer = true
+
+        let link = VsyncLink(layer: layer, display: displayID) { [weak self] drawable, vsync in
+            self?.render(to: drawable, presentedAt: vsync)
+        }
+        guard link.start() else { return nil }
+        vsyncLink = link
+        return view
     }
 
     private func findXRealScreen() -> NSScreen? {
@@ -320,11 +358,9 @@ extension SpatialRenderer: SCStreamDelegate {
     }
 }
 
-// MARK: - MTKViewDelegate
+// MARK: - Rendering
 
-extension SpatialRenderer: MTKViewDelegate {
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-
+extension SpatialRenderer {
     /// The output window covers the glasses' own desktop, so a cursor there could not click
     /// anything. Carry it across to the display on the other side. It must never be sent
     /// back where it came from: if the glasses sit between two displays, that traps it.
@@ -346,12 +382,8 @@ extension SpatialRenderer: MTKViewDelegate {
         CGAssociateMouseAndMouseCursorPosition(1)
     }
 
-    func draw(in view: MTKView) {
-        keepCursorOffGlasses()
-
-        guard let drawable = view.currentDrawable,
-              let descriptor = view.currentRenderPassDescriptor else { return }
-
+    /// Draw one frame. Runs on the render thread.
+    private func render(to drawable: CAMetalDrawable, presentedAt announced: CFTimeInterval) {
         // Get latest captured frame
         frameLock.lock()
         let pixelBuffer = currentPixelBuffer
@@ -373,7 +405,14 @@ extension SpatialRenderer: MTKViewDelegate {
               let cvTex = cvTexture,
               let texture = CVMetalTextureGetTexture(cvTex) else { return }
 
-        let state = spatialTracker.state
+        timingLock.lock()
+        let delay = presentationDelay
+        timingLock.unlock()
+
+        // Take the head pose as late as possible
+        let state = spatialTracker.state(presentedAt: announced + delay)
+        let poseTime = CACurrentMediaTime()
+        let tanHalfFOV = Self.tanHalfFOV(diagonal: state.fieldOfView)
         var uniforms = SpatialUniforms(
             headRotation: simd_float3x3(state.orientation),
             tanHalfFOV: tanHalfFOV,
@@ -381,6 +420,10 @@ extension SpatialRenderer: MTKViewDelegate {
         )
 
         // Render
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = drawable.texture
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].storeAction = .store
         descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -396,16 +439,52 @@ extension SpatialRenderer: MTKViewDelegate {
         // may reuse its memory while it is being drawn.
         let isFirstFrame = !firstFrameReported
         firstFrameReported = true
-        commandBuffer.addCompletedHandler { [weak self] _ in
+        commandBuffer.addCompletedHandler { [weak self] buffer in
+            self?.recordGPUTime(buffer.gpuEndTime - buffer.gpuStartTime)
             withExtendedLifetime((cvTex, pixelBuffer)) {}
             if isFirstFrame {
                 DispatchQueue.main.async { self?.onFirstFrame?() }
             }
         }
+        drawable.addPresentedHandler { [weak self] shown in
+            self?.recordPresentation(at: shown.presentedTime, announced: announced, poseTime: poseTime)
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
 
         frameCount += 1
+    }
+
+    private func recordGPUTime(_ time: CFTimeInterval) {
+        timingLock.lock()
+        maxGPUTime = max(maxGPUTime, time)
+        timingLock.unlock()
+    }
+
+    /// Learn when frames really appear, so that the prediction aims at the right moment.
+    private func recordPresentation(at time: CFTimeInterval, announced: CFTimeInterval, poseTime: CFTimeInterval) {
+        timingLock.lock()
+        defer { timingLock.unlock() }
+        if time > 0 {
+            let error = min(max(time - announced, -0.03), 0.03)
+            // Follow the median: single late frames must not shift the prediction
+            presentationDelay += min(max(error - presentationDelay, -0.0001), 0.0001)
+            latencies.append(time - poseTime)
+        } else {
+            droppedFrames += 1
+        }
+        let now = CACurrentMediaTime()
+        guard now - lastTimingLog > 2 else { return }
+        if debugLog, !latencies.isEmpty {
+            let sorted = latencies.sorted()
+            NSLog("[Timing] %.0f fps, pose to display median %.1f ms, 95%% %.1f ms, dropped %d, delay %.1f ms, GPU max %.1f ms",
+                  Double(sorted.count) / (now - lastTimingLog), sorted[sorted.count / 2] * 1000,
+                  sorted[sorted.count * 95 / 100] * 1000, droppedFrames, presentationDelay * 1000, maxGPUTime * 1000)
+        }
+        latencies.removeAll(keepingCapacity: true)
+        droppedFrames = 0
+        maxGPUTime = 0
+        lastTimingLog = now
     }
 }
 
@@ -415,4 +494,76 @@ enum SpatialRendererError: Error {
     case displayNotFound
     case metalSetupFailed
     case capturePermissionDenied
+}
+
+/// Renders on its own high-priority thread at a fixed time before each display refresh.
+///
+/// The display link only provides the timing. Drawing right before the refresh and asking
+/// for the drawable at that moment keeps frames from queueing up in the window server.
+private final class VsyncLink {
+    private let layer: CAMetalLayer
+    private let render: (CAMetalDrawable, CFTimeInterval) -> Void
+
+    /// Time reserved for drawing a frame. With two buffers, 3.5 ms gave the most even timing.
+    private let budget = 0.0035
+    private var link: CVDisplayLink?
+    private let lock = NSLock()
+    private var vsync = 0.0
+    private var period = 1.0 / 120
+    private var stopped = false
+
+    init(layer: CAMetalLayer, display: CGDirectDisplayID,
+         render: @escaping (CAMetalDrawable, CFTimeInterval) -> Void) {
+        self.layer = layer
+        self.render = render
+        CVDisplayLinkCreateWithCGDisplay(display, &link)
+    }
+
+    func start() -> Bool {
+        guard let link else { return false }
+        let ticks = CVGetHostClockFrequency()
+        CVDisplayLinkSetOutputHandler(link) { [weak self] link, _, output, _, _ in
+            guard let self else { return kCVReturnSuccess }
+            let refresh = CVDisplayLinkGetActualOutputVideoRefreshPeriod(link)
+            self.lock.lock()
+            self.vsync = Double(output.pointee.hostTime) / ticks
+            if refresh > 0.002, refresh < 0.05 { self.period = refresh }
+            self.lock.unlock()
+            return kCVReturnSuccess
+        }
+        guard CVDisplayLinkStart(link) == kCVReturnSuccess else { return false }
+        let thread = Thread { [self] in run() }
+        thread.name = "com.ultraxreal.render"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        return true
+    }
+
+    func stop() {
+        if let link { CVDisplayLinkStop(link) }
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    private func run() {
+        var last = 0.0
+        while true {
+            lock.lock()
+            let (reference, period, stopped) = (self.vsync, self.period, self.stopped)
+            lock.unlock()
+            if stopped { return }
+            guard reference > 0 else { Thread.sleep(forTimeInterval: 0.002); continue }
+
+            // First refresh that can still be reached and was not served yet
+            let earliest = max(CACurrentMediaTime() + budget, last + period / 2)
+            let target = reference + ((earliest - reference) / period).rounded(.up) * period
+            let wait = target - budget - CACurrentMediaTime()
+            if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+            last = target
+            autoreleasepool {
+                if let drawable = layer.nextDrawable() { render(drawable, target) }
+            }
+        }
+    }
 }

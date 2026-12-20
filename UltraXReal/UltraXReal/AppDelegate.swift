@@ -18,6 +18,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var displayCheck: DispatchWorkItem?
     private var rearrangeAttempts = 0
     private var panelBlackout: LaptopPanelBlackout?
+    private var tuningPanel: TrackingTuningPanel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -161,18 +162,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         sensItem.submenu = sensMenu
         spatialMenu.addItem(sensItem)
 
-        // Smoothing
-        let smoothMenu = NSMenu()
-        for smooth in SpatialSmoothing.allCases {
-            let item = NSMenuItem(title: smooth.rawValue.capitalized, action: #selector(changeSmoothing(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = smooth.rawValue
-            if settings.spatialSmoothing == smooth { item.state = .on }
-            smoothMenu.addItem(item)
-        }
-        let smoothItem = NSMenuItem(title: "Smoothing", action: nil, keyEquivalent: "")
-        smoothItem.submenu = smoothMenu
-        spatialMenu.addItem(smoothItem)
+        let tuneItem = NSMenuItem(title: "Fine-Tune Tracking…", action: #selector(showTuningPanel), keyEquivalent: "")
+        tuneItem.target = self
+        spatialMenu.addItem(tuneItem)
 
         // Lean-to-Zoom toggle
         let zoomItem = NSMenuItem(title: "Lean-to-Zoom", action: #selector(toggleLeanToZoom(_:)), keyEquivalent: "")
@@ -366,11 +358,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             // 4. Start spatial tracker
             let tracker = SpatialTracker(imuService: imu)
-            tracker.sensitivity = self.settings.spatialSensitivity
-            tracker.smoothing = self.settings.spatialSmoothing
-            tracker.displaySize = CGFloat(self.settings.spatialDisplaySize)
-            tracker.leanToZoomEnabled = self.settings.leanToZoomEnabled
             self.spatialTracker = tracker
+            self.applyTrackingOptions()
 
             // 5. Start renderer
             let renderer = SpatialRenderer(
@@ -601,7 +590,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func changeDisplaySize(_ sender: NSMenuItem) {
         settings.spatialDisplaySize = Double(sender.tag) / 100
-        spatialTracker?.displaySize = CGFloat(settings.spatialDisplaySize)
+        applyTrackingOptions()
         buildMenu()
     }
 
@@ -634,21 +623,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let raw = sender.representedObject as? String,
               let sens = SpatialSensitivity(rawValue: raw) else { return }
         settings.spatialSensitivity = sens
-        spatialTracker?.sensitivity = sens
+        applyTrackingOptions()
         buildMenu()
     }
 
-    @objc private func changeSmoothing(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let smooth = SpatialSmoothing(rawValue: raw) else { return }
-        settings.spatialSmoothing = smooth
-        spatialTracker?.smoothing = smooth
-        buildMenu()
+    @objc private func showTuningPanel() {
+        if tuningPanel == nil {
+            tuningPanel = TrackingTuningPanel(settings: settings) { [weak self] in self?.applyTrackingOptions() }
+        }
+        tuningPanel?.show()
+    }
+
+    private func applyTrackingOptions() {
+        var options = SpatialTracker.Options()
+        options.sensitivity = settings.spatialSensitivity
+        options.displaySize = CGFloat(settings.spatialDisplaySize)
+        options.leanToZoomEnabled = settings.leanToZoomEnabled
+        options.displayLatency = settings.spatialDisplayLatency / 1000
+        options.fieldOfView = settings.spatialFieldOfView
+        spatialTracker?.options = options
     }
 
     @objc private func toggleLeanToZoom(_ sender: NSMenuItem) {
         settings.leanToZoomEnabled.toggle()
-        spatialTracker?.leanToZoomEnabled = settings.leanToZoomEnabled
+        applyTrackingOptions()
         buildMenu()
     }
 
@@ -762,5 +760,80 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 button.image?.isTemplate = true
             }
         }
+    }
+}
+
+/// Small window to adjust the tracking to the glasses while looking through them.
+final class TrackingTuningPanel: NSObject {
+    private let settings: Settings
+    private let onChange: () -> Void
+    private let panel: NSPanel
+    private let latencySlider = NSSlider(value: 0, minValue: -10, maxValue: 30, target: nil, action: nil)
+    private let fovSlider = NSSlider(value: 0, minValue: 40, maxValue: 54, target: nil, action: nil)
+    private let latencyLabel = NSTextField(labelWithString: "")
+    private let fovLabel = NSTextField(labelWithString: "")
+
+    init(settings: Settings, onChange: @escaping () -> Void) {
+        self.settings = settings
+        self.onChange = onChange
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 270),
+                        styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+        super.init()
+
+        for slider in [latencySlider, fovSlider] {
+            slider.target = self
+            slider.action = #selector(sliderChanged)
+            slider.isContinuous = true
+            slider.widthAnchor.constraint(equalToConstant: 400).isActive = true
+        }
+        let latencyHint = NSTextField(wrappingLabelWithString: "Shake your head slightly. Display moves with your head: increase. Display moves against it: decrease.")
+        let fovHint = NSTextField(wrappingLabelWithString: "Turn your head slowly. Display moves with your head: decrease. Display moves against it: increase.")
+        for hint in [latencyHint, fovHint] {
+            hint.textColor = .secondaryLabelColor
+            hint.preferredMaxLayoutWidth = 400
+        }
+        let reset = NSButton(title: "Reset", target: self, action: #selector(resetValues))
+
+        let stack = NSStackView(views: [latencyLabel, latencySlider, latencyHint, fovLabel, fovSlider, fovHint, reset])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.setCustomSpacing(20, after: latencyHint)
+        stack.setCustomSpacing(16, after: fovHint)
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        panel.title = "Fine-Tune Tracking"
+        panel.contentView = stack
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        refresh()
+    }
+
+    func show() {
+        refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func refresh() {
+        latencySlider.doubleValue = settings.spatialDisplayLatency
+        fovSlider.doubleValue = settings.spatialFieldOfView
+        latencyLabel.stringValue = String(format: "Latency compensation: %.1f ms", settings.spatialDisplayLatency)
+        fovLabel.stringValue = String(format: "Field of view: %.1f°", settings.spatialFieldOfView)
+    }
+
+    @objc private func sliderChanged() {
+        settings.spatialDisplayLatency = (latencySlider.doubleValue * 2).rounded() / 2
+        settings.spatialFieldOfView = (fovSlider.doubleValue * 10).rounded() / 10
+        refresh()
+        onChange()
+    }
+
+    @objc private func resetValues() {
+        settings.spatialDisplayLatency = Settings.defaultDisplayLatency
+        settings.spatialFieldOfView = Settings.defaultFieldOfView
+        refresh()
+        onChange()
     }
 }

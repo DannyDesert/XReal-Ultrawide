@@ -14,7 +14,8 @@ final class Settings: ObservableObject {
         static let launchAtLogin = "launchAtLogin"
         static let spatialMode = "spatialModeEnabled"
         static let sensitivity = "spatialSensitivity"
-        static let smoothing = "spatialSmoothing"
+        static let displayLatency = "spatialDisplayLatency"
+        static let fieldOfView = "spatialFieldOfView"
         static let spatialAsMain = "spatialAsMainDisplay"
         static let displaySize = "spatialDisplaySize"
         static let spatialResolution = "spatialResolution"
@@ -48,8 +49,17 @@ final class Settings: ObservableObject {
         didSet { defaults.set(spatialSensitivity.rawValue, forKey: Keys.sensitivity) }
     }
 
-    @Published var spatialSmoothing: SpatialSmoothing {
-        didSet { defaults.set(spatialSmoothing.rawValue, forKey: Keys.smoothing) }
+    static let defaultDisplayLatency = 6.0
+    static let defaultFieldOfView = 46.0
+
+    /// Milliseconds between presenting a frame and seeing it in the glasses.
+    @Published var spatialDisplayLatency: Double {
+        didSet { defaults.set(spatialDisplayLatency, forKey: Keys.displayLatency) }
+    }
+
+    /// Diagonal field of view of the glasses in degrees.
+    @Published var spatialFieldOfView: Double {
+        didSet { defaults.set(spatialFieldOfView, forKey: Keys.fieldOfView) }
     }
 
     /// Show the whole desktop in the glasses and black out the laptop panel.
@@ -81,8 +91,8 @@ final class Settings: ObservableObject {
         let sensRaw = defaults.string(forKey: Keys.sensitivity) ?? SpatialSensitivity.medium.rawValue
         self.spatialSensitivity = SpatialSensitivity(rawValue: sensRaw) ?? .medium
 
-        let smoothRaw = defaults.string(forKey: Keys.smoothing) ?? SpatialSmoothing.balanced.rawValue
-        self.spatialSmoothing = SpatialSmoothing(rawValue: smoothRaw) ?? .balanced
+        self.spatialDisplayLatency = defaults.object(forKey: Keys.displayLatency) as? Double ?? Self.defaultDisplayLatency
+        self.spatialFieldOfView = defaults.object(forKey: Keys.fieldOfView) as? Double ?? Self.defaultFieldOfView
 
         self.spatialAsMainDisplay = defaults.object(forKey: Keys.spatialAsMain) == nil
             || defaults.bool(forKey: Keys.spatialAsMain)

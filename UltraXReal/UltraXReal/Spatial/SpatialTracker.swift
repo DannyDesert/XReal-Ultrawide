@@ -1,5 +1,4 @@
 import Foundation
-import Combine
 import simd
 
 /// View state derived from head tracking.
@@ -8,6 +7,8 @@ struct SpatialState {
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     /// Width of the display relative to the field of view, including lean-to-zoom.
     var displaySize: CGFloat = 1.0
+    /// Diagonal field of view in degrees.
+    var fieldOfView: Double = 46
 }
 
 /// Sensitivity presets for head tracking.
@@ -21,60 +22,6 @@ enum SpatialSensitivity: String, CaseIterable, Codable {
         case .medium: return 1.0
         case .high: return 1.5
         }
-    }
-}
-
-/// Smoothing presets for head tracking.
-enum SpatialSmoothing: String, CaseIterable, Codable {
-    case responsive, balanced, smooth
-
-    /// Filter cutoff in Hz while the head is still (lower = calmer image).
-    var restCutoff: Float {
-        switch self {
-        case .responsive: return 1.5
-        case .balanced: return 0.6
-        case .smooth: return 0.25
-        }
-    }
-}
-
-/// Speed-adaptive low-pass for orientations (after the 1€ filter): strong smoothing while
-/// the head is still, almost none while it turns.
-struct OrientationFilter {
-    var restCutoff: Float = 0.6
-
-    /// Added cutoff (Hz) per degree/second. Limits the lag while turning to ~0.16°.
-    private let speedGain: Float = 1.0
-    private let velocityCutoff: Float = 2.0
-    private let dt: Float = 0.001  // the IMU delivers 1000 samples per second
-
-    private(set) var value = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-    private var previous: simd_quatf?
-    private var velocity = SIMD3<Float>.zero  // degrees per second, smoothed
-
-    mutating func reset() {
-        value = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-        previous = nil
-        velocity = .zero
-    }
-
-    mutating func update(_ q: simd_quatf) -> simd_quatf {
-        if let previous {
-            // Smoothing the velocity as a vector lets tremor cancel itself out
-            var delta = previous.inverse * q
-            if delta.real < 0 { delta = simd_quatf(vector: -delta.vector) }
-            let raw = delta.imag * (2 * 180 / .pi / dt)
-            velocity += (raw - velocity) * alpha(velocityCutoff)
-        }
-        previous = q
-        let cutoff = restCutoff + speedGain * simd_length(velocity)
-        value = simd_slerp(value, q, alpha(cutoff)).normalized
-        return value
-    }
-
-    private func alpha(_ cutoff: Float) -> Float {
-        let x = 2 * .pi * cutoff * dt
-        return x / (1 + x)
     }
 }
 
@@ -107,81 +54,75 @@ enum SpatialResolution: String, CaseIterable {
     }
 }
 
-/// Turns IMU quaternions into a smoothed head orientation and zoom level.
+/// Computes where the head will point when a frame becomes visible.
 ///
-/// The full rotation (yaw, pitch and roll) is kept, so the renderer can show the
-/// display as a plane that is fixed in space.
-final class SpatialTracker: ObservableObject {
+/// The full rotation (yaw, pitch and roll) is kept, so the renderer can show the display as
+/// a plane that is fixed in space. The orientation is deliberately not smoothed: the sensor
+/// is quiet, and anything filtered out here would not be compensated on the display.
+final class SpatialTracker {
 
-    @Published private(set) var state = SpatialState()
+    /// Settings, changed on the main thread and read by the render thread.
+    struct Options {
+        var sensitivity: SpatialSensitivity = .medium
+        /// Width of the floating display relative to the field of view (1.0 fits exactly).
+        var displaySize: CGFloat = 1.0
+        var leanToZoomEnabled = true
+        /// Time between presenting a frame and seeing it in the glasses.
+        var displayLatency: Double = 0.006
+        /// Diagonal field of view of the glasses in degrees.
+        var fieldOfView: Double = 46
+    }
 
-    var sensitivity: SpatialSensitivity = .medium
-    var smoothing: SpatialSmoothing = .balanced
-    /// Width of the floating display relative to the field of view (1.0 fits exactly).
-    var displaySize: CGFloat = 1.0
-    var leanToZoomEnabled: Bool = true
-    var zoomSensitivity: CGFloat = 2.0
-    var zoomThreshold: CGFloat = 0.15  // radians of pitch before zoom kicks in
+    var options: Options {
+        get { lock.lock(); defer { lock.unlock() }; return storedOptions }
+        set { lock.lock(); storedOptions = newValue; lock.unlock() }
+    }
 
-    private let debugLog = UserDefaults.standard.bool(forKey: "spatialDebugLog")
-    private var lastDebugLog = Date.distantPast
-    private var filter = OrientationFilter()
-    private var neutralPitch: CGFloat = 0
-
-    private weak var imuService: XRealIMUService?
-    private var cancellable: AnyCancellable?
+    private let lock = NSLock()
+    private var storedOptions = Options()
+    private let imuService: XRealIMUService
+    private let zoomSensitivity: CGFloat = 2.0
+    private let zoomThreshold: CGFloat = 0.15  // radians of pitch before zoom kicks in
+    private let maxPrediction = 0.06
+    private var smoothedZoom: CGFloat = 1.0    // render thread only
 
     init(imuService: XRealIMUService) {
         self.imuService = imuService
-
-        cancellable = imuService.orientationSubject
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] rawQuat in
-                guard let self else { return }
-                let relQuat = imuService.relativeOrientation
-                self.update(orientation: relQuat)
-            }
     }
 
-    /// Reset tracker to center and recenter the IMU reference.
+    /// Make the current view direction the center of the display.
     func recenter() {
-        imuService?.recenter()
-        neutralPitch = 0
-        filter.reset()
-        state.orientation = filter.value
+        imuService.recenter()
     }
 
-    // MARK: - Private
+    /// View state for a frame that is presented at `time` (host time).
+    func state(presentedAt time: CFTimeInterval) -> SpatialState {
+        let options = self.options
+        let pose = imuService.relativePose
+        let horizon = time + options.displayLatency - pose.time + XRealIMUService.rateDelay
+        let predicted = Self.predict(pose, seconds: min(max(horizon, 0), maxPrediction))
 
-    private func update(orientation: simd_quatf) {
-        filter.restCutoff = smoothing.restCutoff
-        let smoothed = filter.update(orientation)
-        let (yaw, pitch) = eulerAngles(from: smoothed)
-
-        // Lean-to-zoom: pitch delta from neutral as depth proxy
+        // Lean-to-zoom: pitch as depth proxy
         var zoom: CGFloat = 1.0
-        if leanToZoomEnabled {
-            let pitchDelta = pitch - neutralPitch
-            if pitchDelta > zoomThreshold {
-                zoom = 1.0 + (pitchDelta - zoomThreshold) * zoomSensitivity
-                zoom = min(zoom, 2.5)
-            }
+        if options.leanToZoomEnabled {
+            let excess = pitch(of: predicted) - zoomThreshold
+            if excess > 0 { zoom = min(1.0 + excess * zoomSensitivity, 2.5) }
         }
+        smoothedZoom += (zoom - smoothedZoom) * 0.1
 
-        state = SpatialState(
-            orientation: scaled(smoothed, by: Float(sensitivity.gain)),
-            displaySize: displaySize * zoom
+        return SpatialState(
+            orientation: scaled(predicted, by: Float(options.sensitivity.gain)),
+            displaySize: options.displaySize * smoothedZoom,
+            fieldOfView: options.fieldOfView
         )
+    }
 
-        if debugLog, Date().timeIntervalSince(lastDebugLog) > 0.5 {
-            lastDebugLog = Date()
-            let q = smoothed
-            let roll = atan2(2 * (q.real * q.imag.x + q.imag.y * q.imag.z),
-                             1 - 2 * (q.imag.x * q.imag.x + q.imag.y * q.imag.y))
-            NSLog("[Tracker] yaw %.1f° pitch %.1f° roll %.1f° size %.2f",
-                  Double(yaw * 180 / .pi), Double(pitch * 180 / .pi),
-                  Double(roll * 180 / .pi), Double(displaySize * zoom))
-        }
+    /// Continue the current rotation for a short time.
+    static func predict(_ pose: HeadPose, seconds: Double) -> simd_quatf {
+        let rotation = pose.rate * Float(seconds * .pi / 180)
+        let angle = simd_length(rotation)
+        guard angle > 1e-7 else { return pose.orientation }
+        return (pose.orientation * simd_quatf(angle: angle, axis: rotation / angle)).normalized
     }
 
     /// Scale the rotation angle; 1.0 leaves the rotation unchanged.
@@ -191,27 +132,8 @@ final class SpatialTracker: ObservableObject {
         return simd_quatf(angle: shortest.angle * gain, axis: shortest.axis)
     }
 
-    /// Extract yaw and pitch from a quaternion (ZYX Euler convention).
-    private func eulerAngles(from q: simd_quatf) -> (yaw: CGFloat, pitch: CGFloat) {
-        let ix = q.imag.x
-        let iy = q.imag.y
-        let iz = q.imag.z
-        let r = q.real
-
-        // Yaw (Z-axis rotation)
-        let siny = 2.0 * (r * iz + ix * iy)
-        let cosy = 1.0 - 2.0 * (iy * iy + iz * iz)
-        let yaw = CGFloat(atan2(siny, cosy))
-
-        // Pitch (Y-axis rotation)
-        let sinp = 2.0 * (r * iy - iz * ix)
-        let pitch: CGFloat
-        if abs(sinp) >= 1 {
-            pitch = CGFloat(copysign(Float.pi / 2, sinp))
-        } else {
-            pitch = CGFloat(asin(sinp))
-        }
-
-        return (yaw, pitch)
+    private func pitch(of q: simd_quatf) -> CGFloat {
+        let sine = 2 * (q.real * q.imag.y - q.imag.z * q.imag.x)
+        return CGFloat(asin(min(max(sine, -1), 1)))
     }
 }
