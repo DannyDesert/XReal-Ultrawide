@@ -427,14 +427,17 @@ extension SpatialRenderer {
         let state = spatialTracker.state(presentedAt: announced + delay)
         let poseTime = CACurrentMediaTime()
         // A field of view chosen by the user scales the whole view
-        let scale = state.fieldOfView.map {
-            Float(tan($0 / 2 * .pi / 180) / tan(optics.diagonal / 2 * .pi / 180))
-        } ?? 1
+        var scale: Float = 1
+        if let chosen = state.fieldOfView {
+            let degrees = Double.pi / 180
+            scale = Float(tan(chosen / 2 * degrees) / tan(optics.diagonal / 2 * degrees))
+        }
+        // The display keeps the aspect ratio of what is captured
+        let halfWidth: Float = optics.span.x / 2 * scale * Float(state.displaySize)
+        let aspect: Float = Float(canvasHeight) / Float(canvasWidth)
         var uniforms = SpatialUniforms(
             headRotation: simd_float3x3(state.orientation),
-            // The display keeps the aspect ratio of what is captured
-            displayHalfExtent: SIMD2(1, Float(canvasHeight) / Float(canvasWidth))
-                * (optics.span.x / 2 * scale * Float(state.displaySize)),
+            displayHalfExtent: SIMD2<Float>(halfWidth, halfWidth * aspect),
             viewOrigin: optics.origin * scale,
             viewSpan: optics.span * scale,
             scanRotation: state.scanRotation,
