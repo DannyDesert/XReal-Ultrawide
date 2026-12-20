@@ -24,6 +24,10 @@ final class SpatialRenderer: NSObject, ObservableObject {
     /// Called on the main queue when rendering could not be started.
     var onFailure: ((String) -> Void)?
 
+    /// Called once on the main queue when the desktop is visible in the glasses.
+    var onFirstFrame: (() -> Void)?
+    private var firstFrameReported = false
+
     private var screenObserver: NSObjectProtocol?
 
     private let virtualDisplayID: CGDirectDisplayID
@@ -253,11 +257,15 @@ final class SpatialRenderer: NSObject, ObservableObject {
     // MARK: - Screen Capture
 
     private func startCapture() async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-
-        guard let display = content.displays.first(where: { $0.displayID == virtualDisplayID }) else {
-            throw SpatialRendererError.displayNotFound
+        // The canvas can be missing for a moment while displays are being rearranged
+        var found: SCDisplay?
+        for attempt in 0..<10 {
+            if attempt > 0 { try await Task.sleep(nanoseconds: 300_000_000) }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            found = content.displays.first { $0.displayID == virtualDisplayID }
+            if found != nil { break }
         }
+        guard let display = found else { throw SpatialRendererError.displayNotFound }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
 
@@ -306,6 +314,7 @@ extension SpatialRenderer: SCStreamDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.isRunning = false
         }
+        reportFailure("Screen capture was stopped: \(error.localizedDescription)")
     }
 }
 
@@ -383,8 +392,13 @@ extension SpatialRenderer: MTKViewDelegate {
 
         // Keep the captured frame alive until the GPU is done, otherwise ScreenCaptureKit
         // may reuse its memory while it is being drawn.
-        commandBuffer.addCompletedHandler { _ in
+        let isFirstFrame = !firstFrameReported
+        firstFrameReported = true
+        commandBuffer.addCompletedHandler { [weak self] _ in
             withExtendedLifetime((cvTex, pixelBuffer)) {}
+            if isFirstFrame {
+                DispatchQueue.main.async { self?.onFirstFrame?() }
+            }
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()

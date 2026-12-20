@@ -17,6 +17,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var displayObserver: NSObjectProtocol?
     private var displayCheck: DispatchWorkItem?
     private var rearrangeAttempts = 0
+    private var panelBlackout: LaptopPanelBlackout?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -27,6 +28,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         installHotKeyHandler()
+        leaveSpatialModeWhenLocked()
         buildMenu()
 
         // Restore previous state
@@ -109,6 +111,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         spatialMenu.addItem(recenterItem)
 
         spatialMenu.addItem(NSMenuItem.separator())
+
+        let mainItem = NSMenuItem(title: "Main Display in Glasses (Laptop Dark)", action: #selector(toggleSpatialAsMain), keyEquivalent: "")
+        mainItem.target = self
+        mainItem.state = settings.spatialAsMainDisplay ? .on : .off
+        spatialMenu.addItem(mainItem)
 
         // Display size
         let sizeMenu = NSMenu()
@@ -360,6 +367,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             renderer.onFailure = { [weak self] message in
                 self?.failSpatialMode(message)
             }
+            // Only go dark once the desktop is really visible in the glasses
+            renderer.onFirstFrame = { [weak self] in
+                guard let self, self.isSpatialActive, self.settings.spatialAsMainDisplay else { return }
+                let blackout = LaptopPanelBlackout(canvasID: virtualID)
+                blackout.start()
+                self.panelBlackout = blackout
+                #if DEBUG
+                // Test hook for the watchdog: hang the main thread after N seconds
+                let hang = UserDefaults.standard.double(forKey: "spatialDebugHangAfter")
+                if hang > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + hang) { Thread.sleep(forTimeInterval: 60) } }
+                #endif
+            }
             renderer.start()
             self.spatialRenderer = renderer
 
@@ -404,7 +423,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func applySpatialLayout(canvasID: CGDirectDisplayID, glassesID: CGDirectDisplayID) {
         let resolution = settings.spatialResolution
         displayManager.activateSpatialCanvasMode(width: resolution.width, height: resolution.height)
-        if !DisplayMirrorHelper.arrangeForSpatial(canvasID: canvasID, glassesID: glassesID) {
+        let arranged = settings.spatialAsMainDisplay
+            ? DisplayMirrorHelper.arrangeAsMain(canvasID: canvasID, glassesID: glassesID)
+            : DisplayMirrorHelper.arrangeForSpatial(canvasID: canvasID, glassesID: glassesID)
+        if !arranged {
             print("[Spatial] Could not arrange displays")
         }
     }
@@ -430,7 +452,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             if CGDisplayPixelsWide(canvasID) == self.settings.spatialResolution.width,
-               DisplayMirrorHelper.isArrangedForSpatial(canvasID: canvasID) {
+               self.settings.spatialAsMainDisplay
+                   ? DisplayMirrorHelper.isArrangedAsMain(canvasID: canvasID)
+                   : DisplayMirrorHelper.isArrangedForSpatial(canvasID: canvasID) {
                 self.rearrangeAttempts = 0
             } else if self.rearrangeAttempts < 3 {
                 self.rearrangeAttempts += 1
@@ -442,7 +466,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: check)
     }
 
+    /// The lock screen is not shown in the glasses, so the laptop panel has to be visible.
+    private func leaveSpatialModeWhenLocked() {
+        let leave: (Notification) -> Void = { [weak self] _ in
+            if self?.isSpatialActive == true { self?.disableSpatialMode() }
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: leave)
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main, using: leave)
+        }
+    }
+
     private func disableSpatialMode() {
+        // First of all, make the laptop panel visible again
+        panelBlackout?.stop()
+        panelBlackout = nil
+
         displayCheck?.cancel()
         displayCheck = nil
         if let observer = displayObserver {
@@ -488,7 +528,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               resolution != settings.spatialResolution else { return }
         settings.spatialResolution = resolution
         buildMenu()
-        // The virtual display has to be recreated
+        restartSpatialMode()
+    }
+
+    @objc private func toggleSpatialAsMain() {
+        settings.spatialAsMainDisplay.toggle()
+        buildMenu()
+        restartSpatialMode()
+    }
+
+    private func restartSpatialMode() {
         if isSpatialActive {
             disableSpatialMode()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in

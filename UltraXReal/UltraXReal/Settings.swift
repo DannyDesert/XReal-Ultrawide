@@ -15,6 +15,7 @@ final class Settings: ObservableObject {
         static let spatialMode = "spatialModeEnabled"
         static let sensitivity = "spatialSensitivity"
         static let smoothing = "spatialSmoothing"
+        static let spatialAsMain = "spatialAsMainDisplay"
         static let displaySize = "spatialDisplaySize"
         static let spatialResolution = "spatialResolution"
         static let leanToZoom = "leanToZoomEnabled"
@@ -51,6 +52,11 @@ final class Settings: ObservableObject {
         didSet { defaults.set(spatialSmoothing.rawValue, forKey: Keys.smoothing) }
     }
 
+    /// Show the whole desktop in the glasses and black out the laptop panel.
+    @Published var spatialAsMainDisplay: Bool {
+        didSet { defaults.set(spatialAsMainDisplay, forKey: Keys.spatialAsMain) }
+    }
+
     /// Width of the floating display relative to the field of view.
     @Published var spatialDisplaySize: Double {
         didSet { defaults.set(spatialDisplaySize, forKey: Keys.displaySize) }
@@ -77,6 +83,9 @@ final class Settings: ObservableObject {
 
         let smoothRaw = defaults.string(forKey: Keys.smoothing) ?? SpatialSmoothing.balanced.rawValue
         self.spatialSmoothing = SpatialSmoothing(rawValue: smoothRaw) ?? .balanced
+
+        self.spatialAsMainDisplay = defaults.object(forKey: Keys.spatialAsMain) == nil
+            || defaults.bool(forKey: Keys.spatialAsMain)
 
         let size = defaults.double(forKey: Keys.displaySize)
         self.spatialDisplaySize = size > 0 ? size : 1.0

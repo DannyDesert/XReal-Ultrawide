@@ -19,6 +19,7 @@ final class VirtualDisplayManager: ObservableObject {
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var wasActiveBeforeSleep = false
+    private var isSpatialCanvas = false
 
     init() {
         setupSleepWakeObservers()
@@ -41,6 +42,7 @@ final class VirtualDisplayManager: ObservableObject {
         guard !isActive else { return }
         lastError = nil
 
+        isSpatialCanvas = false
         displayQueue.async { [weak self] in
             self?.createDisplay(resolution: resolution)
         }
@@ -67,6 +69,7 @@ final class VirtualDisplayManager: ObservableObject {
         guard !isActive else { return }
         lastError = nil
 
+        isSpatialCanvas = true
         displayQueue.async { [weak self] in
             self?.createSpatialDisplay(width: width, height: height)
         }
@@ -212,8 +215,9 @@ final class VirtualDisplayManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            self.wasActiveBeforeSleep = self.isActive
-            if self.isActive {
+            // Spatial mode is ended by AppDelegate and not resumed
+            self.wasActiveBeforeSleep = self.isActive && !self.isSpatialCanvas
+            if self.wasActiveBeforeSleep {
                 self.disable()
             }
         }
