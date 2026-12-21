@@ -124,3 +124,7 @@
 "Only with two or three screens. 0 % puts them in a flat row, 100 % turns each one towards you." = "Nur bei zwei oder drei Bildschirmen. 0 % stellt sie in eine flache Reihe, 100 % dreht jeden zu dir.";
 "Screens turned towards you: %d %%" = "Bildschirme zu dir gedreht: %d %%";
 "Gap between screens: %d %%" = "Abstand zwischen den Bildschirmen: %d %%";
+"Curved Screens" = "Gewölbte Bildschirme";
+"Like a curved monitor: every part is equally far away" = "Wie ein Curved-Monitor: jede Stelle gleich weit entfernt";
+"0 % is a flat screen, 100 % bends it around you like a curved monitor." = "0 % ist ein flacher Bildschirm, 100 % wölbt ihn wie einen Curved-Monitor um dich herum.";
+"Curved screens: %d %%" = "Wölbung der Bildschirme: %d %%";

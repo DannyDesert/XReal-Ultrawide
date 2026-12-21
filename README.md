@@ -97,13 +97,14 @@ The menu stays simple: mode, **Center Picture**, **Picture Size**, **Text Size**
 **Up to three screens**
 - One, two or three virtual screens, each its own macOS display with its own windows
 - Curved around you, so each screen faces you when you turn to it – or in a flat row
+- Optionally curved screens, like a curved monitor: every column is equally far away, so the edges stay sharp
 - The middle screen holds the menu bar; the mouse moves between them as they stand in front of you
 
 **Travel Mode**
 - When the train or car takes a curve and you stay turned away, the picture slowly comes back in front of you
 
 **Expert Mode**
-- Fine-tune latency, field of view, scan-out compensation, curvature and gap of the screens
+- Fine-tune latency, field of view, scan-out compensation, curvature and gap of the screens, how much each screen is curved
 - Recalibrate, head tracking sensitivity, live readings
 - Static ultrawide mode (2560×1080, 3440×1440 or 3840×1080)
 

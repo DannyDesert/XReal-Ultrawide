@@ -16,6 +16,8 @@ struct SpatialState {
     /// Arrangement of several screens: how far they face the user (0–1) and their gap.
     var monitorCurvature: Float = 1
     var monitorGap: Float = 0.03
+    /// How much each screen itself is curved: 0 = flat, 1 = every column equally far away.
+    var screenBend: Float = 0
 }
 
 /// Sensitivity presets for head tracking.
@@ -79,6 +81,7 @@ final class SpatialTracker {
         /// Arrangement of several screens: how far they face the user (0–1) and their gap.
         var monitorCurvature: Double = 1
         var monitorGap: Double = 0.03
+        var screenBend: Double = 0
     }
 
     var options: Options {
@@ -123,7 +126,8 @@ final class SpatialTracker {
             fieldOfView: options.fieldOfView,
             scanRotation: pose.rate * (.pi / 180) * gain * Float(options.scanOutTime / 2),
             monitorCurvature: Float(options.monitorCurvature),
-            monitorGap: Float(options.monitorGap)
+            monitorGap: Float(options.monitorGap),
+            screenBend: Float(options.screenBend)
         )
     }
 

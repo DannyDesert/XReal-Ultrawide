@@ -212,6 +212,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(L("Curved Around You"), #selector(toggleCurvedMonitors), to: screens,
             enabled: settings.monitorCount > 1, checked: settings.monitorCurvature > 0,
             hint: L("Every screen faces you when you turn to it"))
+        add(L("Curved Screens"), #selector(toggleCurvedScreens), to: screens, checked: settings.screenBend > 0,
+            hint: L("Like a curved monitor: every part is equally far away"))
         if settings.glassesMode == .mirror {
             add(L("Same Picture on Both always shows one screen"), to: screens, enabled: false)
         }
@@ -894,6 +896,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         options.travelMode = settings.travelMode
         options.monitorCurvature = settings.monitorCurvature
         options.monitorGap = settings.monitorGap
+        options.screenBend = settings.screenBend
         spatialTracker?.options = options
     }
 
@@ -924,6 +927,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleCurvedMonitors() {
         settings.monitorCurvature = settings.monitorCurvature > 0 ? 0 : Settings.defaultMonitorCurvature
+        applyTrackingOptions()
+    }
+
+    @objc private func toggleCurvedScreens() {
+        settings.screenBend = settings.screenBend > 0 ? 0 : 1
         applyTrackingOptions()
     }
 
@@ -1034,6 +1042,8 @@ final class TrackingTuningPanel: NSObject {
     private let curveLabel = NSTextField(labelWithString: "")
     private let gapSlider = NSSlider(value: 0, minValue: 0, maxValue: 20, target: nil, action: nil)
     private let gapLabel = NSTextField(labelWithString: "")
+    private let bendSlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let bendLabel = NSTextField(labelWithString: "")
     private let scanLabel = NSTextField(labelWithString: "")
     private let latencyLabel = NSTextField(labelWithString: "")
     private let fovLabel = NSTextField(labelWithString: "")
@@ -1045,11 +1055,11 @@ final class TrackingTuningPanel: NSObject {
         self.settings = settings
         self.glassesFieldOfView = glassesFieldOfView
         self.onChange = onChange
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 520),
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 600),
                         styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
         super.init()
 
-        for slider in [latencySlider, fovSlider, scanSlider, curveSlider, gapSlider] {
+        for slider in [latencySlider, fovSlider, scanSlider, curveSlider, gapSlider, bendSlider] {
             slider.target = self
             slider.action = #selector(sliderChanged)
             slider.isContinuous = true
@@ -1059,7 +1069,8 @@ final class TrackingTuningPanel: NSObject {
         let fovHint = NSTextField(wrappingLabelWithString: L("Turn your head slowly. Picture moves with your head: decrease. Picture moves against it: increase."))
         let scanHint = NSTextField(wrappingLabelWithString: L("Turn your head quickly from side to side. Vertical edges lean while turning: change the value until they stay upright."))
         let screensHint = NSTextField(wrappingLabelWithString: L("Only with two or three screens. 0 % puts them in a flat row, 100 % turns each one towards you."))
-        for hint in [latencyHint, fovHint, scanHint, screensHint] {
+        let bendHint = NSTextField(wrappingLabelWithString: L("0 % is a flat screen, 100 % bends it around you like a curved monitor."))
+        for hint in [latencyHint, fovHint, scanHint, screensHint, bendHint] {
             hint.textColor = .secondaryLabelColor
             hint.preferredMaxLayoutWidth = 400
         }
@@ -1067,14 +1078,16 @@ final class TrackingTuningPanel: NSObject {
 
         let stack = NSStackView(views: [latencyLabel, latencySlider, latencyHint, fovLabel, fovSlider, fovHint,
                                         scanLabel, scanSlider, scanHint,
-                                        curveLabel, curveSlider, gapLabel, gapSlider, screensHint, reset])
+                                        curveLabel, curveSlider, gapLabel, gapSlider, screensHint,
+                                        bendLabel, bendSlider, bendHint, reset])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
         stack.setCustomSpacing(20, after: latencyHint)
         stack.setCustomSpacing(20, after: fovHint)
         stack.setCustomSpacing(20, after: scanHint)
-        stack.setCustomSpacing(16, after: screensHint)
+        stack.setCustomSpacing(20, after: screensHint)
+        stack.setCustomSpacing(16, after: bendHint)
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
         panel.title = L("Fine-Tune Head Tracking")
         panel.contentView = stack
@@ -1098,6 +1111,8 @@ final class TrackingTuningPanel: NSObject {
         scanSlider.doubleValue = settings.spatialScanOutTime
         curveSlider.doubleValue = settings.monitorCurvature * 100
         gapSlider.doubleValue = settings.monitorGap * 100
+        bendSlider.doubleValue = settings.screenBend * 100
+        bendLabel.stringValue = String(format: L("Curved screens: %d %%"), Int((settings.screenBend * 100).rounded()))
         curveLabel.stringValue = String(format: L("Screens turned towards you: %d %%"), Int((settings.monitorCurvature * 100).rounded()))
         gapLabel.stringValue = String(format: L("Gap between screens: %d %%"), Int((settings.monitorGap * 100).rounded()))
         scanLabel.stringValue = String(format: L("Scan-out compensation: %.1f ms"), settings.spatialScanOutTime)
@@ -1114,6 +1129,7 @@ final class TrackingTuningPanel: NSObject {
         settings.spatialScanOutTime = (scanSlider.doubleValue * 2).rounded() / 2
         settings.monitorCurvature = curveSlider.doubleValue.rounded() / 100
         settings.monitorGap = gapSlider.doubleValue.rounded() / 100
+        settings.screenBend = bendSlider.doubleValue.rounded() / 100
         refresh()
         onChange()
     }
@@ -1124,6 +1140,7 @@ final class TrackingTuningPanel: NSObject {
         settings.spatialScanOutTime = Settings.defaultScanOutTime
         settings.monitorCurvature = Settings.defaultMonitorCurvature
         settings.monitorGap = Settings.defaultMonitorGap
+        settings.screenBend = 0
         refresh()
         onChange()
     }

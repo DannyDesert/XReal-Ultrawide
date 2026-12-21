@@ -39,6 +39,7 @@ final class Settings: ObservableObject {
         static let monitorCount = "monitorCount"
         static let monitorCurvature = "monitorCurvature"
         static let monitorGap = "monitorGap"
+        static let screenBend = "screenBend"
         static let spatialAsMain = "spatialAsMainDisplay"  // before view modes
         static let glassesMode = "glassesMode"
         static let displaySize = "spatialDisplaySize"
@@ -114,6 +115,10 @@ final class Settings: ObservableObject {
     @Published var monitorGap: Double {
         didSet { defaults.set(monitorGap, forKey: Keys.monitorGap) }
     }
+    /// How much each screen itself is curved: 0 = flat, 1 = every column equally far away.
+    @Published var screenBend: Double {
+        didSet { defaults.set(screenBend, forKey: Keys.screenBend) }
+    }
     static let defaultMonitorCurvature = 1.0
     static let defaultMonitorGap = 0.03
 
@@ -161,6 +166,7 @@ final class Settings: ObservableObject {
         self.monitorCount = min(max(defaults.object(forKey: Keys.monitorCount) as? Int ?? 1, 1), 3)
         self.monitorCurvature = defaults.object(forKey: Keys.monitorCurvature) as? Double ?? Self.defaultMonitorCurvature
         self.monitorGap = defaults.object(forKey: Keys.monitorGap) as? Double ?? Self.defaultMonitorGap
+        self.screenBend = min(max(defaults.double(forKey: Keys.screenBend), 0), 1)
 
         let oldDefault: ViewMode = defaults.object(forKey: Keys.spatialAsMain) == nil
             || defaults.bool(forKey: Keys.spatialAsMain) ? .glassesOnly : .extended

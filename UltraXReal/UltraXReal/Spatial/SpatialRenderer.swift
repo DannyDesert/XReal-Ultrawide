@@ -18,6 +18,7 @@ struct SpatialUniforms {
     var planeCenter: SIMD3<Float>       // middle of the screen, distance 1 = in front
     var planeRight: SIMD3<Float>        // unit vector along the screen to the right
     var planeNormal: SIMD3<Float>       // unit vector away from the user
+    var screenRadius: Float             // radius of a curved screen; 0 = flat
 }
 
 /// Where the screens stand in space, seen from above (x forward, y right; z down is the
@@ -27,19 +28,26 @@ enum ScreenLayout {
         var center: SIMD3<Float>
         var right: SIMD3<Float>
         var normal: SIMD3<Float>
+        /// A curved screen is part of an upright cylinder with this radius; 0 = flat.
+        var radius: Float = 0
     }
 
     /// - Parameters:
     ///   - halfWidth: half the screen width at distance 1
     ///   - curvature: 0 = flat row, 1 = every screen is tangent to the circle around the user
     ///   - gap: space between the screens as a share of the screen width
-    static func planes(count: Int, halfWidth: Float, curvature: Float, gap: Float) -> [Plane] {
+    ///   - bend: how much each screen itself is curved: 0 = flat, 1 = a circle around the user
+    static func planes(count: Int, halfWidth: Float, curvature: Float, gap: Float, bend: Float = 0) -> [Plane] {
+        // A curved screen keeps its width along the arc; its edges come closer to the user
+        let radius: Float = bend > 0.001 ? 1 / min(bend, 1) : 0
+        let lateral = radius > 0 ? radius * sin(halfWidth / radius) : halfWidth
+        let depth = radius > 0 ? radius * (1 - cos(halfWidth / radius)) : 0
         guard count > 1 else {
-            return [Plane(center: SIMD3(1, 0, 0), right: SIMD3(0, 1, 0), normal: SIMD3(1, 0, 0))]
+            return [Plane(center: SIMD3(1, 0, 0), right: SIMD3(0, 1, 0), normal: SIMD3(1, 0, 0), radius: radius)]
         }
         let spacing = 2 * halfWidth * max(gap, 0)
         // Angle between neighbours at which they face the user and still touch at the edges
-        let step = min(max(curvature, 0), 1) * 2 * atan(halfWidth + spacing / 2)
+        let step = min(max(curvature, 0), 1) * 2 * atan((lateral + spacing / 2) / (1 - depth))
         let middle = Float(count - 1) / 2
 
         // Build the row from the left edge of the first screen, then move it into place
@@ -49,27 +57,29 @@ enum ScreenLayout {
             let turn = (Float(index) - middle) * step
             let right = SIMD3<Float>(-sin(turn), cos(turn), 0)
             let normal = SIMD3<Float>(cos(turn), sin(turn), 0)
-            planes.append(Plane(center: edge + right * halfWidth, right: right, normal: normal))
+            planes.append(Plane(center: edge + right * lateral + normal * depth, right: right, normal: normal,
+                                radius: radius))
             if index < count - 1 {
                 let next = (Float(index + 1) - middle) * step
                 let between = simd_normalize(right + SIMD3(-sin(next), cos(next), 0))
-                edge += right * (2 * halfWidth) + between * spacing
+                edge += right * (2 * lateral) + between * spacing
             }
         }
-        // The middle of the row lies straight ahead, at the distance where the screens next
-        // to the view direction are as far away as a single screen
-        let center: SIMD3<Float>
-        let distance: Float
+        // The middle of the row lies straight ahead; the screens next to the view direction
+        // are as far away as a single screen
+        let shift: SIMD3<Float>
         if count % 2 == 1 {
-            center = planes[count / 2].center
-            distance = 1
+            shift = SIMD3<Float>(1, 0, 0) - planes[count / 2].center
         } else {
             let left = planes[count / 2 - 1], right = planes[count / 2]
-            center = (left.center + left.right * halfWidth + right.center - right.right * halfWidth) / 2
-            distance = 1 / cos(step / 2)
+            let leftEdge: SIMD3<Float> = left.center + left.right * lateral - left.normal * depth
+            let rightEdge: SIMD3<Float> = right.center - right.right * lateral - right.normal * depth
+            let joint: SIMD3<Float> = (leftEdge + rightEdge) / 2
+            let offset = right.center - joint
+            let distance = (1 - simd_dot(offset, right.normal)) / right.normal.x
+            shift = SIMD3<Float>(distance, 0, 0) - joint
         }
-        let shift = SIMD3<Float>(distance, 0, 0) - center
-        return planes.map { Plane(center: $0.center + shift, right: $0.right, normal: $0.normal) }
+        return planes.map { Plane(center: $0.center + shift, right: $0.right, normal: $0.normal, radius: $0.radius) }
     }
 }
 
@@ -520,10 +530,12 @@ extension SpatialRenderer {
             offsetScale: scale,
             planeCenter: SIMD3(1, 0, 0),
             planeRight: SIMD3(0, 1, 0),
-            planeNormal: SIMD3(1, 0, 0)
+            planeNormal: SIMD3(1, 0, 0),
+            screenRadius: 0
         )
         let planes = ScreenLayout.planes(count: sourceDisplayIDs.count, halfWidth: halfWidth,
-                                         curvature: state.monitorCurvature, gap: state.monitorGap)
+                                         curvature: state.monitorCurvature, gap: state.monitorGap,
+                                         bend: state.screenBend)
 
         // Render
         let descriptor = MTLRenderPassDescriptor()
@@ -543,6 +555,7 @@ extension SpatialRenderer {
             uniforms.planeCenter = plane.center
             uniforms.planeRight = plane.right
             uniforms.planeNormal = plane.normal
+            uniforms.screenRadius = plane.radius
             encoder.setFragmentTexture(frame.texture, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SpatialUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)

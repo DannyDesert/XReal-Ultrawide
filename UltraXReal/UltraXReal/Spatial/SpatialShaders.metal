@@ -11,6 +11,7 @@ struct SpatialUniforms {
     float3 planeCenter;        // middle of the screen, distance 1 = in front
     float3 planeRight;         // unit vector along the screen to the right
     float3 planeNormal;        // unit vector away from the user
+    float screenRadius;        // radius of a curved screen; 0 = flat
 };
 
 struct VertexOut {
@@ -87,10 +88,28 @@ fragment float4 spatialFragment(
     float3 ray = uniforms.headRotation * local;
 
     // Where the ray meets the screen, in screen coordinates (z down is the same for all)
-    float facing = dot(ray, uniforms.planeNormal);
-    float3 point = ray * (dot(uniforms.planeCenter, uniforms.planeNormal) / max(facing, 1e-4));
-    float3 onScreen = point - uniforms.planeCenter;
-    float2 hit = float2(dot(onScreen, uniforms.planeRight), onScreen.z);
+    float facing;
+    float2 hit;
+    float radius = uniforms.screenRadius;
+    if (radius > 0.0) {
+        // Curved: an upright cylinder whose axis lies behind the screen; the user is inside.
+        // The position across the screen is the length along the arc.
+        float2 axis = (uniforms.planeCenter - uniforms.planeNormal * radius).xy;
+        float2 flat = ray.xy;
+        float a = dot(flat, flat);
+        float b = dot(flat, axis);
+        float root = b * b - a * (dot(axis, axis) - radius * radius);
+        float t = (b + sqrt(max(root, 0.0))) / max(a, 1e-8);
+        float2 fromAxis = flat * t - axis;
+        float angle = atan2(dot(fromAxis, uniforms.planeRight.xy), dot(fromAxis, uniforms.planeNormal.xy));
+        facing = (root > 0.0 && a > 1e-8) ? t : -1.0;
+        hit = float2(radius * angle, ray.z * t - uniforms.planeCenter.z);
+    } else {
+        facing = dot(ray, uniforms.planeNormal);
+        float3 point = ray * (dot(uniforms.planeCenter, uniforms.planeNormal) / max(facing, 1e-4));
+        float3 onScreen = point - uniforms.planeCenter;
+        hit = float2(dot(onScreen, uniforms.planeRight), onScreen.z);
+    }
     float2 uv = hit / uniforms.displayHalfExtent * 0.5 + 0.5;
     float2 dx = dfdx(uv);
     float2 dy = dfdy(uv);
