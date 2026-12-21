@@ -167,6 +167,13 @@ final class XRealIMUService: ObservableObject {
     }
 
     /// Latest head pose relative to the reference. Can be called from any thread.
+    /// Head orientation in the sensor's own frame, independent of centering.
+    var orientation: simd_quatf {
+        poseLock.lock()
+        defer { poseLock.unlock() }
+        return latestPose.orientation
+    }
+
     var relativePose: HeadPose {
         poseLock.lock()
         defer { poseLock.unlock() }

@@ -23,6 +23,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var displayObserver: NSObjectProtocol?
     private var displayCheck: DispatchWorkItem?
     private var rearrangeAttempts = 0
+    /// The displays sleep: macOS then ends the screen recording, which is no error.
+    private var screensAsleep = false
+    private var recordingLostWhileAsleep = false
+    private var lastScreenWake: CFTimeInterval = 0
+    private var restartedAfterWake = false
+    private var headActivity: HeadActivityMonitor?
     private var panelBlackout: PanelBlackout?
     private var glassesBlank: GlassesBlank?
     /// Set while the displays are being restored or another mode is about to start.
@@ -443,10 +449,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelBlackout?.stop()
         panelBlackout = nil
 
-        // The renderer only stays if it keeps capturing the same screens
+        // The virtual screens and the renderer only stay if the same screens are shown;
+        // a missing renderer is created again further down
         let screens = mode.usesCanvas ? settings.monitorCount : 0
-        let keepCanvas = mode.usesCanvas && displayManager.isActive && spatialRenderer != nil
-            && displayManager.canvasIDs.count == screens
+        let keepCanvas = mode.usesCanvas && displayManager.isActive && displayManager.canvasIDs.count == screens
         if !keepCanvas {
             spatialRenderer?.stop()
             spatialRenderer = nil
@@ -541,7 +547,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 canvasHeight: size.1
             )
             renderer.onFailure = { [weak self] message in
-                self?.failSpatialMode(message)
+                self?.rendererFailed(message)
             }
             // Only go dark once the desktop is really visible in the glasses
             renderer.onFirstFrame = { [weak self] in
@@ -557,6 +563,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         isStarting = false
         isSpatialActive = true
+        if headActivity == nil, let imu = imuService {
+            let monitor = HeadActivityMonitor(imuService: imu)
+            monitor.start()
+            headActivity = monitor
+        }
         registerHotKeys()
         watchDisplays(mode: mode, sourceIDs: sourceIDs, glassesID: xrealID)
         settings.displayWasEnabled = true
@@ -671,7 +682,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
+    /// The screen recording stopped. While the displays sleep, or right after they woke up,
+    /// that is expected: show the glasses mode again instead of giving up.
+    private func rendererFailed(_ message: String) {
+        guard isSpatialActive || isStarting else { return }
+        NSLog("[Mode] Recording stopped: %@ (displays asleep: %d)", message, screensAsleep ? 1 : 0)
+        if screensAsleep {
+            recordingLostWhileAsleep = true
+            return
+        }
+        if CACurrentMediaTime() - lastScreenWake < 5, !restartedAfterWake {
+            restartedAfterWake = true
+            restartRenderer()
+            return
+        }
+        // The notification that the displays sleep may come a moment after the error
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.isSpatialActive || self.isStarting else { return }
+            if self.screensAsleep {
+                self.recordingLostWhileAsleep = true
+            } else {
+                self.failSpatialMode(message)
+            }
+        }
+    }
+
+    /// Start the picture in the glasses again, keeping the virtual screens and the mode.
+    private func restartRenderer() {
+        guard isSpatialActive, !isStarting else { return }
+        spatialRenderer?.stop()
+        spatialRenderer = nil
+        show(settings.glassesMode)
+    }
+
     private func failSpatialMode(_ message: String) {
+        NSLog("[Mode] Leaving the glasses mode: %@", message)
         disableSpatialMode()
         let alert = NSAlert()
         alert.messageText = L("Your screen could not be shown in the glasses")
@@ -740,8 +785,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scheduleDisplayCheck(mode: ViewMode, sourceIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID) {
         displayCheck?.cancel()
         let check = DispatchWorkItem { [weak self] in
-            guard let self, self.isSpatialActive else { return }
+            // While the displays sleep nothing is checked; waking up rebuilds what is needed
+            guard let self, self.isSpatialActive, !self.screensAsleep else { return }
             guard CGDisplayIsOnline(glassesID) != 0, sourceIDs.allSatisfy({ CGDisplayIsOnline($0) != 0 }) else {
+                NSLog("[Mode] Leaving the glasses mode: a display is gone")
                 self.disableSpatialMode()
                 return
             }
@@ -759,16 +806,57 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The lock screen is not shown in the glasses, so the laptop panel has to be visible.
     private func leaveSpatialModeWhenLocked() {
-        let leave: (Notification) -> Void = { [weak self] _ in
-            if self?.isSpatialActive == true || self?.isStarting == true { self?.disableSpatialMode() }
+        let leave: (Notification) -> Void = { [weak self] note in
+            if self?.isSpatialActive == true || self?.isStarting == true {
+                NSLog("[Mode] Leaving the glasses mode: %@", note.name.rawValue)
+                self?.disableSpatialMode()
+            }
         }
+        // macOS also reports a lock when the displays only go to sleep, even if no password
+        // is needed when they wake up. Then wait and decide on waking up (see below).
         DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: leave)
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, self.isSpatialActive || self.isStarting else { return }
+            if self.screensAsleep { return }
+            // The notice that the displays sleep may come a moment later
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, !self.screensAsleep, Self.isScreenLocked else { return }
+                leave(note)
+            }
+        }
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main, using: leave)
         }
-        // The USB connection pauses during sleep: close the sensor and open it again after
         let center = NSWorkspace.shared.notificationCenter
+        // When the displays sleep, macOS ends the screen recording. Wait, and continue in
+        // the same mode when they wake up. Locking still leaves the glasses mode (above).
+        center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            NSLog("[Mode] Displays sleep")
+            self?.screensAsleep = true
+        }
+        center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            NSLog("[Mode] Displays woke up, recording lost: %d", self.recordingLostWhileAsleep ? 1 : 0)
+            self.screensAsleep = false
+            self.lastScreenWake = CACurrentMediaTime()
+            self.restartedAfterWake = false
+            // Give macOS a moment to show the lock screen, if a password is needed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, !self.screensAsleep, self.isSpatialActive || self.isStarting else { return }
+                if Self.isScreenLocked {
+                    // The password has to be typed on the laptop
+                    NSLog("[Mode] Leaving the glasses mode: locked after the displays slept")
+                    self.disableSpatialMode()
+                } else if self.recordingLostWhileAsleep {
+                    self.recordingLostWhileAsleep = false
+                    self.restartRenderer()
+                } else {
+                    self.displayCheck?.perform()
+                }
+            }
+        }
+        // The USB connection pauses during sleep: close the sensor and open it again after
         center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.spatialTracker == nil else { return }
             self.sensorRetry?.cancel()
@@ -778,6 +866,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.keepSensorRunning() }
         }
+    }
+
+    /// Whether the lock screen is shown right now.
+    private static var isScreenLocked: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 
     private func disableSpatialMode(restarting: Bool = false) {
@@ -798,6 +892,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         spatialRenderer?.stop()
         spatialRenderer = nil
         spatialTracker = nil
+        headActivity?.stop()
+        headActivity = nil
+        recordingLostWhileAsleep = false
         // The sensor keeps running and learning while the glasses are connected
         if sensorReleased {
             imuService?.stop()

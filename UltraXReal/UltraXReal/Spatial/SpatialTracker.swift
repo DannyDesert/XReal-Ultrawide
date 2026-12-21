@@ -1,5 +1,6 @@
 import Foundation
 import simd
+import IOKit.pwr_mgt
 
 /// View state derived from head tracking.
 struct SpatialState {
@@ -171,5 +172,65 @@ final class SpatialTracker {
         let shortest = q.real < 0 ? simd_quatf(vector: -q.vector) : q
         guard gain != 1, simd_length(shortest.imag) > 1e-6 else { return shortest }
         return simd_quatf(angle: shortest.angle * gain, axis: shortest.axis)
+    }
+}
+
+/// macOS only counts the keyboard and the mouse as activity, so the displays would go dark
+/// while someone reads in the glasses. This tells macOS that the user is active while the
+/// head moves back and forth. A steady turn, as in a train curve, and small jolts do not
+/// count, so glasses lying around still let the Mac go to sleep and lock.
+final class HeadActivityMonitor {
+    private let imuService: XRealIMUService
+    private var samples: [simd_quatf] = []
+    private var timer: Timer?
+    private var ticks = 0
+    private var assertion: IOPMAssertionID = 0
+
+    /// Over the last 30 seconds the head must have turned at least this much in total …
+    /// (worn: 36–440°, lying on a shaking table: below 10°)
+    private static let minimumPath: Float = 20
+    /// … and more than twice as far as it ended up from where it started.
+    private static let backAndForth: Float = 2
+
+    init(imuService: XRealIMUService) {
+        self.imuService = imuService
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.sample() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        samples = []
+    }
+
+    private func sample() {
+        samples.append(imuService.orientation)
+        if samples.count > 30 { samples.removeFirst() }
+        ticks += 1
+        guard ticks % 10 == 0, samples.count >= 10, Self.isMoving(samples) else { return }
+        IOPMAssertionDeclareUserActivity("UltraXReal: head movement in the glasses" as CFString,
+                                         kIOPMUserActiveLocal, &assertion)
+    }
+
+    /// Whether the orientations, one per second, show a head looking around.
+    static func isMoving(_ samples: [simd_quatf]) -> Bool {
+        guard let first = samples.first, let last = samples.last else { return false }
+        let path = zip(samples, samples.dropFirst()).reduce(Float(0)) { $0 + angle($1.0, $1.1) }
+        return path >= minimumPath && path > backAndForth * angle(first, last)
+    }
+
+    /// Angle between two orientations in degrees.
+    private static func angle(_ a: simd_quatf, _ b: simd_quatf) -> Float {
+        2 * acos(min(abs(simd_dot(a.vector, b.vector)), 1)) * 180 / .pi
     }
 }
