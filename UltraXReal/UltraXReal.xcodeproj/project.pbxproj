@@ -31,6 +31,9 @@
 		B1F000010000000000000002 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B2F000010000000000000002 /* Metal.framework */; };
 		B1F000010000000000000003 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B2F000010000000000000003 /* MetalKit.framework */; };
 		B1F000010000000000000004 /* ScreenCaptureKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B2F000010000000000000004 /* ScreenCaptureKit.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
+		C10000010000000000000001 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = C20000010000000000000001 /* Localizable.strings */; };
+		D10000010000000000000001 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000001 /* InfoPlist.strings */; };
+		E10000010000000000000001 /* SetupGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000010000000000000001 /* SetupGuide.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -76,6 +79,11 @@
 		B2F000010000000000000002 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		B2F000010000000000000003 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
 		B2F000010000000000000004 /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
+		C30000010000000000000001 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		C40000010000000000000001 /* de */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = de; path = de.lproj/Localizable.strings; sourceTree = "<group>"; };
+		D30000010000000000000001 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		D40000010000000000000001 /* de */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = de; path = de.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		E20000010000000000000001 /* SetupGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupGuide.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -108,6 +116,7 @@
 			children = (
 				A20000010000000000000001 /* UltraXRealApp.swift */,
 				A2000001000000000000000D /* AppDelegate.swift */,
+				E20000010000000000000001 /* SetupGuide.swift */,
 				A20000010000000000000003 /* VirtualDisplayManager.swift */,
 				A20000010000000000000004 /* DisplayMirrorHelper.swift */,
 				A20000010000000000000005 /* Settings.swift */,
@@ -116,6 +125,8 @@
 				B40000010000000000000001 /* Spatial */,
 				B40000010000000000000005 /* Vendor */,
 				A20000010000000000000007 /* Assets.xcassets */,
+				C20000010000000000000001 /* Localizable.strings */,
+				D20000010000000000000001 /* InfoPlist.strings */,
 				A2000001000000000000000A /* Info.plist */,
 				A2000001000000000000000B /* UltraXReal.entitlements */,
 			);
@@ -247,6 +258,7 @@
 			knownRegions = (
 				en,
 				Base,
+				de,
 			);
 			mainGroup = A40000010000000000000001;
 			productRefGroup = A40000010000000000000004 /* Products */;
@@ -264,6 +276,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000007 /* Assets.xcassets in Resources */,
+				C10000010000000000000001 /* Localizable.strings in Resources */,
+				D10000010000000000000001 /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -278,6 +292,7 @@
 				A10000010000000000000003 /* VirtualDisplayManager.swift in Sources */,
 				A10000010000000000000004 /* DisplayMirrorHelper.swift in Sources */,
 				A10000010000000000000005 /* Settings.swift in Sources */,
+				E10000010000000000000001 /* SetupGuide.swift in Sources */,
 				A10000010000000000000006 /* DisplayResolution.swift in Sources */,
 				A10000010000000000000009 /* AppDelegate.swift in Sources */,
 				B10000010000000000000001 /* XRealIMUService.swift in Sources */,
@@ -297,6 +312,27 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXVariantGroup section */
+		C20000010000000000000001 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				C30000010000000000000001 /* en */,
+				C40000010000000000000001 /* de */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		D20000010000000000000001 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				D30000010000000000000001 /* en */,
+				D40000010000000000000001 /* de */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
 /* Begin XCBuildConfiguration section */
 		A90000010000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -312,7 +348,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -329,7 +365,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.0.0;
+				MARKETING_VERSION = 2.1.0;
 				OTHER_LDFLAGS = "-weak_framework ScreenCaptureKit";
 				PRODUCT_BUNDLE_IDENTIFIER = com.ultraxreal.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -353,7 +389,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -370,7 +406,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.0.0;
+				MARKETING_VERSION = 2.1.0;
 				OTHER_LDFLAGS = "-weak_framework ScreenCaptureKit";
 				PRODUCT_BUNDLE_IDENTIFIER = com.ultraxreal.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";

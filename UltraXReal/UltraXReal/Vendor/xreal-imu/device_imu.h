@@ -157,6 +157,33 @@ extern "C"
 
 		device_imu_event_callback callback;
 		device_imu_calibration_type *calibration;
+
+		// Remaining gyroscope bias after factory calibration (deg/s; roll, pitch, yaw).
+		// Learned while the glasses lie still; may be preset after device_imu_open().
+		float gyro_correction[3];
+		uint32_t gyro_correction_updates;
+
+		// Change of the bias with temperature (deg/s per °C); gyro_correction applies at
+		// 30 °C. May be set at any time from the reading thread.
+		float gyro_temperature_slope[3];
+
+		// Factory calibration as read from the glasses (JSON), or NULL
+		char *calibration_json;
+
+		// Mean rate and temperature of the latest still window that was learned from
+		float still_last_mean[3];
+		float still_last_temperature;
+
+		// Latest corrected rotation rate (deg/s; same axes as the orientation)
+		float rotation_rate[3];
+
+		// State of the stillness detection
+		double still_sum[3];
+		double still_square_sum[3];
+		float still_previous[3];
+		uint32_t still_samples;
+		uint32_t still_windows;
+		double still_temperature_sum;
 	};
 
 	typedef struct device_imu_t device_imu_type;
