@@ -1,9 +1,19 @@
 import Foundation
+import os
 import Combine
 import QuartzCore
 import simd
 
 /// Head pose at one moment.
+/// Writes to the system log in readable form: NSLog hides its text there as <private>.
+/// Read with: /usr/bin/log show --last 1h --predicate 'subsystem == "com.ultraxreal.app"'
+func logPublic(_ format: String, _ arguments: CVarArg...) {
+    let message = String(format: format, arguments: arguments)
+    appLogger.notice("\(message, privacy: .public)")
+}
+
+private let appLogger = Logger(subsystem: "com.ultraxreal.app", category: "app")
+
 struct HeadPose {
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     var rate = SIMD3<Float>.zero          // rotation rate, degrees per second
@@ -143,9 +153,10 @@ final class XRealIMUService: ObservableObject {
     func stop() {
         isRunning = false
 
+        // Let the read loop finish (at most one read timeout, or one reconnect attempt)
+        // before freeing the device; while reconnecting it may replace the device.
+        readQueue?.sync {}
         if let dev = device {
-            // Let the read loop finish (at most one read timeout) before freeing the device
-            readQueue?.sync {}
             device_imu_close(dev)
             dev.deallocate()
             device = nil
@@ -196,16 +207,51 @@ final class XRealIMUService: ObservableObject {
         var knownUpdates = device?.pointee.gyro_correction_updates ?? 0
         var temperatureModel = GyroTemperatureModel(serial: serial)
         if let dev = device { temperatureModel.apply(to: dev) }
+        // After reconnecting: the orientation before, and samples to wait for the filter
+        var resume: (lastOrientation: simd_quatf, samplesLeft: Int)?
+        var debugDrop = UserDefaults.standard.double(forKey: "spatialDebugDropSensorAfter")
+        let started = CACurrentMediaTime()
+        var lastSample = (timestamp: UInt64(0), time: started)
+        var invalidReadings = 0
         while isRunning, let dev = device {
-            let err = device_imu_read(dev, 16) // 16ms timeout ≈ 60Hz
+            var err = device_imu_read(dev, 16) // 16ms timeout ≈ 60Hz
+            if debugDrop > 0, CACurrentMediaTime() - started > debugDrop {
+                debugDrop = 0
+                err = DEVICE_IMU_ERROR_UNPLUGGED  // test hook: behave as if the connection dropped
+            }
 
-            if err == DEVICE_IMU_ERROR_UNPLUGGED {
-                print("[IMU] Device unplugged")
-                DispatchQueue.main.async { [weak self] in
-                    self?.isConnected = false
-                    self?.isRunning = false
-                }
-                return
+            // The picture would stand still on the head without the sensor noticing: the
+            // sensor stopped sending, or the filter holds no valid orientation any more.
+            let now = CACurrentMediaTime()
+            if dev.pointee.last_timestamp != lastSample.timestamp {
+                lastSample = (dev.pointee.last_timestamp, now)
+            }
+            invalidReadings = err == DEVICE_IMU_ERROR_INVALID_VALUE ? invalidReadings + 1 : 0
+            let silent = now - lastSample.time > 1
+            let invalid = invalidReadings > 100
+
+            if err == DEVICE_IMU_ERROR_UNPLUGGED || silent || invalid {
+                // A jolt on the cable can drop the sensor while the picture keeps running.
+                // Open it again and carry on where the head was.
+                logPublic("[IMU] Sensor connection lost (%@)",
+                      silent ? "no data for 1 s" : invalid ? "invalid orientation" : "read error")
+                DispatchQueue.main.async { [weak self] in self?.isConnected = false }
+                let lost = CACurrentMediaTime()
+                poseLock.lock()
+                let lastOrientation = latestPose.orientation
+                latestPose.rate = .zero  // the picture holds still instead of turning on
+                latestPose.acceleration = .zero
+                poseLock.unlock()
+                guard let fresh = reopen(replacing: dev) else { break }
+                logPublic("[IMU] Sensor connected again after %.1f s", CACurrentMediaTime() - lost)
+                DispatchQueue.main.async { [weak self] in self?.isConnected = true }
+                knownUpdates = fresh.pointee.gyro_correction_updates
+                temperatureModel.apply(to: fresh)
+                filled = 0
+                resume = (lastOrientation, 500)
+                lastSample = (0, CACurrentMediaTime())
+                invalidReadings = 0
+                continue
             }
 
             if dev.pointee.gyro_correction_updates != knownUpdates {
@@ -228,12 +274,55 @@ final class XRealIMUService: ObservableObject {
                 let (rate, acceleration) = filled == Self.fitLength
                     ? Self.fitLine(history, newest: (next + Self.fitLength - 1) % Self.fitLength)
                     : (history[(next + Self.fitLength - 1) % Self.fitLength], .zero)
+                let orientation = simd_quatf(ix: q.x, iy: q.y, iz: q.z, r: q.w)
+                if let pending = resume {
+                    // Let the new filter find gravity first. Its heading starts anywhere:
+                    // turn the center by the same amount, so the picture stays where it was.
+                    guard pending.samplesLeft <= 0 else {
+                        resume = (pending.lastOrientation, pending.samplesLeft - 1)
+                        continue
+                    }
+                    resume = nil
+                    if let now = Self.heading(orientation), let before = Self.heading(pending.lastOrientation) {
+                        turnCenter(by: (now - before) * 180 / .pi)
+                    }
+                }
                 poseLock.lock()
                 latestPose = HeadPose(orientation: simd_quatf(ix: q.x, iy: q.y, iz: q.z, r: q.w),
                                       rate: rate, acceleration: acceleration, time: CACurrentMediaTime())
                 poseLock.unlock()
             }
         }
+    }
+
+    /// Close the lost connection and open the sensor again, keeping what was learned. Tries
+    /// once a second until it works or the service is stopped. Runs on the reading thread.
+    private func reopen(replacing old: UnsafeMutablePointer<device_imu_type>) -> UnsafeMutablePointer<device_imu_type>? {
+        let correction = old.pointee.gyro_correction
+        let updates = old.pointee.gyro_correction_updates
+        device_imu_close(old)
+        old.deallocate()
+        device = nil
+        while isRunning {
+            for _ in 0..<10 where isRunning { Thread.sleep(forTimeInterval: 0.1) }
+            // Other glasses: let the app start a new service for them
+            guard isRunning, let current = Self.connectedSerial() else { continue }
+            guard current == serial else { break }
+            let fresh = UnsafeMutablePointer<device_imu_type>.allocate(capacity: 1)
+            fresh.initialize(to: device_imu_type())
+            if device_imu_open(fresh, { _, _, _ in }) == DEVICE_IMU_ERROR_NO_ERROR {
+                fresh.pointee.gyro_correction = correction
+                fresh.pointee.gyro_correction_updates = updates
+                device = fresh
+                return fresh
+            }
+            fresh.deallocate()
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.isConnected = false
+            self?.isRunning = false
+        }
+        return nil
     }
 
     /// Least-squares line through the samples, one per millisecond: value and slope at the

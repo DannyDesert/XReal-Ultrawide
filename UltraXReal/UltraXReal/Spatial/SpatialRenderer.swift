@@ -604,7 +604,7 @@ extension SpatialRenderer {
         guard now - lastTimingLog > 2 else { return }
         if debugLog, !latencies.isEmpty {
             let sorted = latencies.sorted()
-            NSLog("[Timing] %.0f fps, pose to display median %.1f ms, 95%% %.1f ms, dropped %d, delay %.1f ms, GPU max %.1f ms",
+            logPublic("[Timing] %.0f fps, pose to display median %.1f ms, 95%% %.1f ms, dropped %d, delay %.1f ms, GPU max %.1f ms",
                   Double(sorted.count) / (now - lastTimingLog), sorted[sorted.count / 2] * 1000,
                   sorted[sorted.count * 95 / 100] * 1000, droppedFrames, presentationDelay * 1000, maxGPUTime * 1000)
         }

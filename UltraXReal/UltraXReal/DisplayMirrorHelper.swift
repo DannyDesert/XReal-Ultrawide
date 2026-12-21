@@ -293,7 +293,7 @@ final class PanelBlackout {
             self.lock.unlock()
             let silence = Double(DispatchTime.now().uptimeNanoseconds - last.uptimeNanoseconds) / 1e9
             if silence > Self.hangTimeout {
-                NSLog("[Spatial] App hangs, exiting to restore the displays")
+                logPublic("[Spatial] App hangs, exiting to restore the displays")
                 _exit(1)
             }
         }

@@ -597,7 +597,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func logTiming(_ step: String, since start: CFTimeInterval) {
         guard UserDefaults.standard.bool(forKey: "spatialDebugLog") else { return }
-        NSLog("[Mode] %@ %@ after %.2f s", settings.glassesMode.rawValue, step, CACurrentMediaTime() - start)
+        logPublic("[Mode] %@ %@ after %.2f s", settings.glassesMode.rawValue, step, CACurrentMediaTime() - start)
     }
 
     /// Pixels captured from a real display: its full resolution, at most 4K wide.
@@ -686,7 +686,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// that is expected: show the glasses mode again instead of giving up.
     private func rendererFailed(_ message: String) {
         guard isSpatialActive || isStarting else { return }
-        NSLog("[Mode] Recording stopped: %@ (displays asleep: %d)", message, screensAsleep ? 1 : 0)
+        logPublic("[Mode] Recording stopped: %@ (displays asleep: %d)", message, screensAsleep ? 1 : 0)
         if screensAsleep {
             recordingLostWhileAsleep = true
             return
@@ -716,7 +716,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func failSpatialMode(_ message: String) {
-        NSLog("[Mode] Leaving the glasses mode: %@", message)
+        logPublic("[Mode] Leaving the glasses mode: %@", message)
         disableSpatialMode()
         let alert = NSAlert()
         alert.messageText = L("Your screen could not be shown in the glasses")
@@ -788,7 +788,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // While the displays sleep nothing is checked; waking up rebuilds what is needed
             guard let self, self.isSpatialActive, !self.screensAsleep else { return }
             guard CGDisplayIsOnline(glassesID) != 0, sourceIDs.allSatisfy({ CGDisplayIsOnline($0) != 0 }) else {
-                NSLog("[Mode] Leaving the glasses mode: a display is gone")
+                logPublic("[Mode] Leaving the glasses mode: a display is gone")
                 self.disableSpatialMode()
                 return
             }
@@ -808,7 +808,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func leaveSpatialModeWhenLocked() {
         let leave: (Notification) -> Void = { [weak self] note in
             if self?.isSpatialActive == true || self?.isStarting == true {
-                NSLog("[Mode] Leaving the glasses mode: %@", note.name.rawValue)
+                logPublic("[Mode] Leaving the glasses mode: %@", note.name.rawValue)
                 self?.disableSpatialMode()
             }
         }
@@ -832,12 +832,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // When the displays sleep, macOS ends the screen recording. Wait, and continue in
         // the same mode when they wake up. Locking still leaves the glasses mode (above).
         center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            NSLog("[Mode] Displays sleep")
+            logPublic("[Mode] Displays sleep")
             self?.screensAsleep = true
         }
         center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            NSLog("[Mode] Displays woke up, recording lost: %d", self.recordingLostWhileAsleep ? 1 : 0)
+            logPublic("[Mode] Displays woke up, recording lost: %d", self.recordingLostWhileAsleep ? 1 : 0)
             self.screensAsleep = false
             self.lastScreenWake = CACurrentMediaTime()
             self.restartedAfterWake = false
@@ -846,7 +846,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, !self.screensAsleep, self.isSpatialActive || self.isStarting else { return }
                 if Self.isScreenLocked {
                     // The password has to be typed on the laptop
-                    NSLog("[Mode] Leaving the glasses mode: locked after the displays slept")
+                    logPublic("[Mode] Leaving the glasses mode: locked after the displays slept")
                     self.disableSpatialMode()
                 } else if self.recordingLostWhileAsleep {
                     self.recordingLostWhileAsleep = false
